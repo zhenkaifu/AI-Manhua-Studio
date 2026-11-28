@@ -21,6 +21,7 @@ from app.api import (
     props,
     scenes,
     shots,
+    video_generation,
 )
 from app.core.config import settings
 from app.workers import generation_worker
@@ -51,7 +52,10 @@ async def lifespan(app: FastAPI):
     if not story_first_result["already_applied"]:
         print(f"[migrations] Story Bible 优先流程迁移完成: {story_first_result}")
     generation_worker.start()
-    yield
+    try:
+        yield
+    finally:
+        await generation_worker.stop()
 
 
 app = FastAPI(
@@ -87,6 +91,7 @@ for router in (
     episodes.router,
     shots.router,
     image_generation.router,
+    video_generation.router,
     production.router,
 ):
     app.include_router(router, prefix=settings.api_prefix)

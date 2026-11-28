@@ -88,17 +88,18 @@ export const api = {
   generationContext: (sid) => req(`/shots/${sid}/generation-context`),
 
   // Image Generation（Stage 3）
+  imageModels: () => req("/image-models"),
   generateShot: (sid, data = { variations: 2 }) =>
     json("POST", `/shots/${sid}/generate`, data),
   generateAll: (eid, data = { variations: 1 }) =>
     json("POST", `/episodes/${eid}/generate-all`, data),
-  generateCharacter: (id) => req(`/characters/${id}/generate`, { method: "POST" }),
-  generateScene: (id) => req(`/scenes/${id}/generate`, { method: "POST" }),
+  generateCharacter: (id, data = {}) => json("POST", `/characters/${id}/generate`, data),
+  generateScene: (id, data = {}) => json("POST", `/scenes/${id}/generate`, data),
   listProps: (pid) => req(`/projects/${pid}/props`),
   createProp: (pid, data) => json("POST", `/projects/${pid}/props`, data),
   updateProp: (id, data) => json("PUT", `/props/${id}`, data),
   deleteProp: (id) => req(`/props/${id}`, { method: "DELETE" }),
-  generateProp: (id) => req(`/props/${id}/generate`, { method: "POST" }),
+  generateProp: (id, data = {}) => json("POST", `/props/${id}/generate`, data),
   extractAssetsFromScripts: (pid) => req(`/projects/${pid}/assets/extract-from-scripts`, { method: "POST" }),
   missingAssetReport: (pid, episodeId) => req(`/projects/${pid}/assets/missing-report${episodeId ? `?episode_id=${episodeId}` : ""}`),
   generateMissingAssets: (pid, data) => json("POST", `/projects/${pid}/assets/generate-missing`, data || {}),
@@ -113,6 +114,11 @@ export const api = {
   getShotPrompt: (sid) => req(`/shots/${sid}/prompt`),
   saveShotPrompt: (sid, data) => json("PUT", `/shots/${sid}/prompt`, data),
   regenerateShot: (sid, data) => json("POST", `/shots/${sid}/regenerate`, data),
+
+  // Video Generation（Stage 8）
+  episodeVideos: (eid) => req(`/episodes/${eid}/videos`),
+  generateVideo: (sid, data) => json("POST", `/shots/${sid}/generate-video`, data),
+  generateAllVideos: (eid, data) => json("POST", `/episodes/${eid}/generate-videos`, data),
 
   // Production Management System
   dashboard: () => req("/dashboard"),

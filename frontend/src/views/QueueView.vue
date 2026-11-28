@@ -17,7 +17,18 @@ const STATUS = {
   failed: "失败",
   cancelled: "已取消",
 };
-const TYPE = { shot: "分镜", character: "角色", scene: "场景", prop: "道具" };
+const TYPE = { shot: "分镜图片", character: "角色", scene: "场景", prop: "道具", video: "分镜视频" };
+function modelLabel(modelId) {
+  if (!modelId) return "";
+  if (modelId.startsWith("fast:sd15:")) return "快速分镜 · SD 1.5 LCM＋IPAdapter";
+  if (modelId.startsWith("checkpoint:")) {
+    const [, family, name] = modelId.split(":");
+    return `${family === "sd15" ? "SD 1.5" : family === "sdxl_turbo" ? "SDXL Turbo 快速" : "SDXL"} · ${name || family}`;
+  }
+  if (modelId.startsWith("unet:")) return `Z-Image · ${modelId.slice(5)}`;
+  if (modelId.startsWith("gguf:")) return `Z-Image 轻量 GGUF · ${modelId.slice(5)}`;
+  return `Z-Image · ${modelId}`;
+}
 const activeJobs = computed(() => jobs.value.filter((j) => ["pending", "running"].includes(j.status)));
 const historyJobs = computed(() => jobs.value.filter((j) => !["pending", "running"].includes(j.status)));
 const visibleJobs = computed(() => tab.value === "active" ? activeJobs.value : jobs.value);
@@ -115,16 +126,34 @@ onBeforeUnmount(() => clearInterval(timer));
               <div class="progress-fill" :class="{ waiting: job.status === 'pending' }" :style="{ width: `${job.progress}%` }"></div>
             </div>
             <p class="muted job-detail">
-              {{ job.current_variation ? `当前第 ${job.current_variation}/${job.variations} 张` : `${job.variations} 张候选图` }}
+              {{ job.target_type === 'video' ? 'AnimateDiff · 1 个 MP4' : job.current_variation ? `当前第 ${job.current_variation}/${job.variations} 张` : `${job.variations} 张候选图` }}
               · {{ job.width }}×{{ job.height }} · {{ job.steps }} 步
+              · {{ modelLabel(job.generation_model) }}
+            </p>
+            <p class="muted job-reference">
+              <template v-if="job.target_type === 'video'">已冻结定稿分镜图 · AnimateDiff Evolved</template>
+              <template v-else-if="job.reference_summary">
+                {{ job.reference_summary.count ? `已冻结 ${job.reference_summary.count} 张资产参考图（角色 ${job.reference_summary.character.length} · 场景 ${job.reference_summary.scene.length}）` : '未使用资产参考图' }}
+              </template>
+              <template v-else>{{ job.target_type === 'shot' ? '历史任务未冻结参考图' : '档案生成不使用资产参考图' }}</template>
+              <span v-if="job.workflow_name"> · {{ job.workflow_name }}</span>
             </p>
           </template>
 
           <div v-else class="finished-row">
-            <img v-if="job.result_asset_id" :src="api.assetFileUrl(job.result_asset_id)" :alt="job.target_name" class="result-thumb" />
+            <video v-if="job.target_type === 'video' && job.result_asset_id" :src="api.assetFileUrl(job.result_asset_id)" class="result-thumb" muted playsinline preload="metadata"></video>
+            <img v-else-if="job.result_asset_id" :src="api.assetFileUrl(job.result_asset_id)" :alt="job.target_name" class="result-thumb" />
             <div>
               <p v-if="job.status === 'failed'" class="error job-error">{{ job.error_message }}</p>
-              <p v-else class="muted job-detail">{{ fmtTime(job.completed_at || job.created_at) }} · {{ job.variations }} 张</p>
+              <p v-else class="muted job-detail">{{ fmtTime(job.completed_at || job.created_at) }} · {{ job.target_type === 'video' ? 'MP4 视频' : `${job.variations} 张` }}</p>
+              <p class="muted job-reference">
+                {{ modelLabel(job.generation_model) }} ·
+                <template v-if="job.target_type === 'video'">定稿图动画化</template>
+                <template v-else-if="job.reference_summary">
+                  {{ job.reference_summary.count ? `${job.reference_summary.count} 张资产参考图` : '未使用资产参考图' }}
+                </template>
+                <template v-else>{{ job.target_type === 'shot' ? '历史任务未冻结参考图' : '档案生成不使用资产参考图' }}</template>
+              </p>
             </div>
           </div>
         </div>

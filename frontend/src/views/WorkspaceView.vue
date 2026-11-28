@@ -15,14 +15,14 @@ import QueueView from './QueueView.vue';
 const props = defineProps({ projectId: { type: String, required: true }, initialStage: { type: Number, default: 1 } });
 const emit = defineEmits(['back', 'project-change']);
 const STAGES = [
-  { id: 1, name: '故事设定', short: 'Story Bible', icon: 'edit', description: '由你定义题材、主角、核心爽点与故事走向，AI 提供可编辑建议。' },
+  { id: 1, name: '故事设定', short: 'Story Bible', icon: 'edit', description: '输入或上传完整故事设定即可继续；AI 提取创作索引为选填步骤。' },
   { id: 2, name: '剧集规划', short: '拆分剧集', icon: 'queue', description: '依据已审批的故事设定，规划每集主线、冲突、高光与结尾。' },
   { id: 3, name: '小说章节', short: '原著管理', icon: 'book', description: '导入并管理项目小说，逐章编辑、排序、拆分与合并。' },
   { id: 4, name: '剧本制作', short: '小说改编', icon: 'edit', description: '尽可能保留原著情节、动机、伏笔和台词，改编为完整可表演的场景剧本。' },
   { id: 5, name: '资产管理', short: '统一视觉', icon: 'users', description: '管理角色、场景与重要道具，统一参考图和视觉设定。' },
   { id: 6, name: '分镜制作', short: '镜头语言', icon: 'grid', description: '把已审批剧本转为可编辑镜头，并关联已有视觉资产。' },
   { id: 7, name: '图像生成与审核', short: '生成定稿', icon: 'image', description: '生成候选图、比较版本，由你逐镜头选择最终画面。' },
-  { id: 8, name: '视频制作就绪', short: '整理交付', icon: 'check', description: '检查交付完整性，导出供视频制作使用的 JSON 制作包。' },
+  { id: 8, name: '视频生成与交付', short: '动态漫剧', icon: 'check', description: '将定稿分镜转为轻量 MP4，管理视频版本，并导出完整制作包。' },
 ];
 const STATUS = { NOT_STARTED: '未开始', IN_PROGRESS: '制作中', AI_GENERATING: 'AI 生成中', REVIEW_REQUIRED: '待人工审批', APPROVED: '已审批', NEEDS_REVISION: '需要修订', FAILED: '生成失败' };
 const workflow = ref(null); const project = ref(null); const episodes = ref([]); const currentStage = ref(1); const currentEpisodeId = ref(''); const stageData = ref(null); const loading = ref(true); const stageLoading = ref(false); const busy = ref(false); const error = ref(''); const notice = ref(''); const stageRef = ref(null); const queueOpen = ref(false); const activeCount = ref(0); const mobileSteps = ref(false);
@@ -149,7 +149,7 @@ onBeforeUnmount(() => clearInterval(queueTimer));
             <ReadyStage v-else-if="currentStage === 8" ref="stageRef" :project-id="projectId" :episode-id="currentEpisodeId" :episodes="episodes" @refresh="refresh" @error="error = $event" @select-episode="selectEpisode" />
           </div>
 
-          <footer class="stage-footer"><button class="btn secondary" :disabled="currentStage === 1 || busy" @click="openStage(currentStage - 1)"><SvgIcon name="back" :size="16" />上一步</button><div class="approval-actions"><button v-if="activeState?.content && Object.keys(activeState.content).length" class="text-action" :disabled="busy" @click="reject">退回修改</button><button class="btn primary approve-button" :disabled="busy || !activeState || activeState.status === 'NOT_STARTED'" @click="approve"><SvgIcon name="check" :size="17" />{{ busy ? '正在提交…' : activeState?.status === 'APPROVED' ? '重新审批并继续' : currentStage === 8 ? '审批并完成制作准备' : '审批并进入下一阶段' }}</button></div><button class="btn secondary next-button" :disabled="currentStage === 8 || busy || !stageStates[currentStage]?.unlocked" @click="openStage(currentStage + 1)">下一步<SvgIcon name="arrow" :size="16" /></button></footer>
+          <footer class="stage-footer"><button class="btn secondary" :disabled="currentStage === 1 || busy" @click="openStage(currentStage - 1)"><SvgIcon name="back" :size="16" />上一步</button><div class="approval-actions"><button v-if="activeState?.content && Object.keys(activeState.content).length" class="text-action" :disabled="busy" @click="reject">退回修改</button><button class="btn primary approve-button" :disabled="busy || !activeState" @click="approve"><SvgIcon name="check" :size="17" />{{ busy ? '正在提交…' : activeState?.status === 'APPROVED' ? '重新审批并继续' : currentStage === 8 ? '审批并完成制作准备' : '审批并进入下一阶段' }}</button></div><button class="btn secondary next-button" :disabled="currentStage === 8 || busy || !stageStates[currentStage]?.unlocked" @click="openStage(currentStage + 1)">下一步<SvgIcon name="arrow" :size="16" /></button></footer>
         </template>
       </main>
     </div>

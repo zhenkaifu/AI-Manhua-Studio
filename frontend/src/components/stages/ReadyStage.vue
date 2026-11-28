@@ -2,6 +2,7 @@
 import { onMounted, ref, watch } from 'vue';
 import { api } from '../../services/api';
 import SvgIcon from '../SvgIcon.vue';
+import VideoProductionPanel from './VideoProductionPanel.vue';
 const props = defineProps({ projectId: String, episodeId: String, episodes: Array });
 const emit = defineEmits(['error', 'select-episode', 'refresh']);
 const readiness = ref(null); const pack = ref(null); const loading = ref(false); const error = ref(''); const expanded = ref(false);
@@ -32,9 +33,10 @@ defineExpose({ save, load });
   <div class="ready-stage">
     <div class="ready-toolbar"><select :value="episodeId" @change="emit('select-episode', $event.target.value)"><option v-for="e in episodes" :key="e.id" :value="e.id">第 {{ e.episode_number }} 集 · {{ e.title }}</option></select><button class="btn secondary small" :disabled="loading" @click="load"><SvgIcon name="refresh" :size="15" />重新检查</button></div>
     <p v-if="error" class="error">{{ error }}</p>
+    <VideoProductionPanel v-if="episodeId" :project-id="projectId" :episode-id="episodeId" @error="error = $event" />
     <section class="ready-overview" :class="{ complete: readiness?.ready }">
       <div class="ready-icon"><SvgIcon :name="readiness?.ready ? 'check' : 'queue'" :size="28" /></div>
-      <div><p class="overline">PRODUCTION READINESS</p><h2>{{ readiness?.ready ? '本集已具备视频制作条件' : '完成最后一轮制作检查' }}</h2><p>{{ readiness?.ready ? '审批本阶段后，可下载完整 JSON 制作包。' : '这里只整理制作数据，不会生成或渲染视频。' }}</p></div>
+      <div><p class="overline">PRODUCTION READINESS</p><h2>{{ readiness?.ready ? '本集已具备完整交付条件' : '完成最后一轮制作检查' }}</h2><p>{{ readiness?.ready ? '可继续生成镜头视频，或审批本阶段并下载完整 JSON 制作包。' : '视频以上游定稿图为输入；缺少定稿图的镜头需先回到图像审核阶段。' }}</p></div>
       <span v-if="readiness" class="score">{{ Object.values(readiness.checks).filter(Boolean).length }} / {{ Object.keys(readiness.checks).length }}</span>
     </section>
     <div class="ready-grid">

@@ -1,10 +1,15 @@
 from fastapi import APIRouter, Depends, UploadFile
+from pydantic import BaseModel
 from sqlalchemy.orm import Session
 from app.database.connection import get_db
 from app.schemas.prop import PropCreate, PropOut, PropUpdate
 from app.services import asset_service, image_generation_service, project_service, prop_service
 
 router = APIRouter(tags=["props"])
+
+
+class GeneratePropRequest(BaseModel):
+    model_name: str | None = None
 
 
 @router.get("/projects/{project_id}/props", response_model=list[PropOut])
@@ -29,8 +34,14 @@ def delete_prop(prop_id: str, db: Session = Depends(get_db)):
 
 
 @router.post("/props/{prop_id}/generate")
-def generate_prop(prop_id: str, db: Session = Depends(get_db)):
-    return image_generation_service.create_job_for_entity(db, "prop", prop_id)
+def generate_prop(
+    prop_id: str,
+    data: GeneratePropRequest | None = None,
+    db: Session = Depends(get_db),
+):
+    return image_generation_service.create_job_for_entity(
+        db, "prop", prop_id, data.model_name if data else None
+    )
 
 
 @router.post("/props/{prop_id}/reference-image")

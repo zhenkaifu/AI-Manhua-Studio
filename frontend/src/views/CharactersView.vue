@@ -3,8 +3,13 @@ import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import { api } from "../services/api";
 import CharacterCard from "../components/CharacterCard.vue";
 import CharacterEditor from "../components/CharacterEditor.vue";
+import ImageModelSelector from "../components/ImageModelSelector.vue";
+import { selectedImageModel } from "../composables/imageModel";
 
-const props = defineProps({ projectId: { type: String, required: true } });
+const props = defineProps({
+  projectId: { type: String, required: true },
+  showModelSelector: { type: Boolean, default: true },
+});
 const characters = ref([]);
 const jobs = ref([]);
 const error = ref("");
@@ -36,7 +41,7 @@ async function generate(c) {
   busyId.value = c.id;
   error.value = "";
   try {
-    await api.generateCharacter(c.id);
+    await api.generateCharacter(c.id, { model_name: selectedImageModel.value });
     notice.value = `「${c.name}」已加入生成队列，完成后会自动更新参考图。`;
     await load();
   } catch (e) {
@@ -77,7 +82,10 @@ onBeforeUnmount(() => clearInterval(pollTimer));
     <span v-if="activeJobs.length" class="badge">{{ activeJobs.length }} 个角色生成中</span>
   </div>
 
-  <button @click="openCreate">+ 新建角色</button>
+  <div class="role-tools">
+    <ImageModelSelector v-if="showModelSelector" />
+    <button @click="openCreate">+ 新建角色</button>
+  </div>
   <p v-if="notice" class="success">{{ notice }}</p>
   <p v-if="error" class="error">{{ error }}</p>
   <p v-if="!characters.length" class="muted" style="margin-top: 16px">
@@ -103,5 +111,8 @@ onBeforeUnmount(() => clearInterval(pollTimer));
 
 <style scoped>
 .view-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; }
+.role-tools { display: flex; align-items: flex-end; justify-content: space-between; gap: 16px; margin: 14px 0; }
+.role-tools :deep(.model-control) { width: min(360px, 100%); }
 .success { color: #86efac; }
+@media (max-width: 650px) { .role-tools { align-items: stretch; flex-direction: column; } }
 </style>

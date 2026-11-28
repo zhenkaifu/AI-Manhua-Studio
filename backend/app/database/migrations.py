@@ -128,6 +128,10 @@ PROGRESS_COLUMNS = {
     "result_asset_id": (
         "ALTER TABLE generation_jobs ADD COLUMN result_asset_id VARCHAR(64)"
     ),
+    "generation_model": (
+        "ALTER TABLE generation_jobs ADD COLUMN generation_model VARCHAR(500) "
+        "NOT NULL DEFAULT 'unet:z_image_turbo_bf16.safetensors'"
+    ),
 }
 
 
@@ -162,7 +166,7 @@ def migrate_generation_progress() -> dict:
         # SQLite 不能直接 DROP NOT NULL。新建表→复制→替换，原表和索引可完整恢复。
         columns = [
             "id", "project_id", "episode_id", "shot_id", "provider", "status",
-            "prompt", "negative_prompt", "workflow_name", "variations", "seed",
+            "prompt", "negative_prompt", "generation_model", "workflow_name", "variations", "seed",
             "width", "height", "steps", "attempts", "error_message", "created_at",
             "completed_at", "upscale", "reference_override", "target_type",
             "target_id", "progress", "progress_message", "current_variation",
@@ -182,6 +186,7 @@ def migrate_generation_progress() -> dict:
                     status VARCHAR(20) NOT NULL,
                     prompt TEXT NOT NULL,
                     negative_prompt TEXT,
+                    generation_model VARCHAR(500) NOT NULL DEFAULT 'unet:z_image_turbo_bf16.safetensors',
                     workflow_name VARCHAR(50) NOT NULL,
                     variations INTEGER NOT NULL,
                     seed INTEGER NOT NULL,
@@ -245,7 +250,7 @@ def migrate_generation_progress() -> dict:
 def migrate_production_system() -> dict:
     """添加项目恢复、剧集规划与阶段状态表；不修改既有图片和业务记录。"""
     from app.database.connection import Base
-    from app.database.models import ApprovalRecord, ProductionRevision, ProductionState, Prop
+    from app.database.models import ApprovalRecord, ProductionRevision, ProductionState, Prop, ShotVideo
 
     added = []
     columns = {
@@ -275,7 +280,7 @@ def migrate_production_system() -> dict:
                     conn.execute(text(ddl))
                     added.append(f"{table}.{name}")
     Base.metadata.create_all(
-        engine, tables=[ProductionState.__table__, ProductionRevision.__table__, ApprovalRecord.__table__, Prop.__table__]
+        engine, tables=[ProductionState.__table__, ProductionRevision.__table__, ApprovalRecord.__table__, Prop.__table__, ShotVideo.__table__]
     )
     # 旧版本道具保存在阶段 JSON 中；首次升级时复制为可持续生成图片的资产档案。
     import json

@@ -230,6 +230,7 @@ async def extract_assets_from_scripts(project_id: str, db: Session = Depends(get
 class GenerateMissingRequest(BaseModel):
     episode_id: str | None = None
     target_ids: list[str] | None = None
+    model_name: str | None = None
 
 
 @router.get("/projects/{project_id}/assets/missing-report")
@@ -242,6 +243,7 @@ def generate_missing_assets(project_id: str, data: GenerateMissingRequest | None
     payload = data or GenerateMissingRequest()
     return production_service.generate_missing_asset_images(
         db, project_id, episode_id=payload.episode_id, target_ids=payload.target_ids,
+        model_name=payload.model_name,
     )
 
 

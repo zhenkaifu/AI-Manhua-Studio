@@ -212,6 +212,9 @@ class GenerationJob(Base):
     )
     prompt: Mapped[str] = mapped_column(Text)
     negative_prompt: Mapped[str | None] = mapped_column(Text, nullable=True)
+    generation_model: Mapped[str] = mapped_column(
+        String(500), default="unet:z_image_turbo_bf16.safetensors"
+    )
     workflow_name: Mapped[str] = mapped_column(String(50), default="z_image_turbo")
     variations: Mapped[int] = mapped_column(Integer, default=2)
     seed: Mapped[int] = mapped_column(Integer)
@@ -249,6 +252,18 @@ class ShotImage(Base):
     character_reference_asset_ids: Mapped[str] = mapped_column(Text, default="[]")
     scene_reference_asset_ids: Mapped[str] = mapped_column(Text, default="[]")
     is_selected: Mapped[bool] = mapped_column(default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class ShotVideo(Base):
+    """由定稿分镜生成的 MP4 版本；历史视频只新增、不覆盖。"""
+
+    __tablename__ = "shot_videos"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: generate_id("video"))
+    shot_id: Mapped[str] = mapped_column(String(64), ForeignKey("shots.id"), index=True)
+    asset_id: Mapped[str] = mapped_column(String(64), ForeignKey("assets.id"))
+    generation_job_id: Mapped[str] = mapped_column(String(64), ForeignKey("generation_jobs.id"))
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 
 

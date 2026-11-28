@@ -24,10 +24,17 @@ from app.database.models import (
 from app.services import entity_linker, prompt_builder
 from app.services.episode_service import get_shot
 
-DEFAULT_WIDTH = 1024
-DEFAULT_HEIGHT = 576  # 16:9 横版分镜
-DEFAULT_STEPS = 6
-DEFAULT_VARIATIONS = 2
+DEFAULT_WIDTH = 512
+DEFAULT_HEIGHT = 288  # 24 GB 统一内存默认使用轻量 16:9 分镜
+DEFAULT_STEPS = 4
+DEFAULT_VARIATIONS = 1
+DEFAULT_IMAGE_MODEL = "fast:sd15:AOM3A1_orangemixs.safetensors"
+
+
+def _default_steps(model_name: str | None) -> int:
+    if (model_name or "").startswith("checkpoint:sdxl_turbo:"):
+        return 4
+    return 24 if (model_name or "").startswith("checkpoint:") else DEFAULT_STEPS
 
 
 class GenerationCancelled(Exception):
@@ -37,6 +44,28 @@ class GenerationCancelled(Exception):
 def _project_style(db: Session, project_id: str) -> str:
     project = db.get(Project, project_id)
     return project.visual_style if project else prompt_builder.DEFAULT_STYLE
+
+
+def _reference_snapshot(context: dict) -> str:
+    """任务创建时冻结参考图身份，切换模型或继续排队都不会改变上游内容。"""
+    characters = [c.get("reference_asset_id") for c in context.get("characters", []) if c.get("reference_asset_id")]
+    scene = context.get("scene") or {}
+    scenes = [scene.get("reference_asset_id")] if scene.get("reference_asset_id") else []
+    # Omni 最多三张：保留最多两个角色，并给核心场景留一个位置。
+    return json.dumps({"character": characters[:2], "scene": scenes[:1]}, ensure_ascii=False)
+
+
+def _reference_summary(job: GenerationJob) -> dict | None:
+    if not job.reference_override:
+        return None
+    try:
+        refs = json.loads(job.reference_override)
+        return {
+            "character": refs.get("character", []), "scene": refs.get("scene", []),
+            "count": len(refs.get("character", [])) + len(refs.get("scene", [])),
+        }
+    except (TypeError, json.JSONDecodeError):
+        return None
 
 
 def _job_out(j: GenerationJob, db: Session | None = None) -> dict:
@@ -70,7 +99,9 @@ def _job_out(j: GenerationJob, db: Session | None = None) -> dict:
         "result_asset_id": j.result_asset_id,
         "prompt": j.prompt,
         "negative_prompt": j.negative_prompt,
+        "generation_model": j.generation_model,
         "workflow_name": j.workflow_name,
+        "reference_summary": _reference_summary(j),
         "variations": j.variations,
         "seed": j.seed,
         "width": j.width,
@@ -118,8 +149,9 @@ def create_job_for_shot(
     variations: int = DEFAULT_VARIATIONS,
     width: int = DEFAULT_WIDTH,
     height: int = DEFAULT_HEIGHT,
-    steps: int = DEFAULT_STEPS,
-    upscale: int = 2,
+    steps: int | None = None,
+    upscale: int = 1,
+    model_name: str | None = None,
 ) -> dict:
     """读取 Phase 2.5 的 generation-context，构建 Prompt，创建生成任务。"""
     shot = get_shot(db, shot_id)
@@ -150,12 +182,14 @@ def create_job_for_shot(
         progress_message="等待生成",
         prompt=prompt,
         negative_prompt=negative,
+        generation_model=model_name or DEFAULT_IMAGE_MODEL,
         variations=max(1, min(variations, 4)),
         seed=random.randint(0, 2**31 - 1),
         width=width,
         height=height,
-        steps=steps,
+        steps=steps if steps is not None else _default_steps(model_name),
         upscale=upscale,
+        reference_override=_reference_snapshot(context),
     )
     db.add(job)
     db.commit()
@@ -167,7 +201,8 @@ def create_job_for_shot(
 
 
 def create_job_for_entity(
-    db: Session, entity_type: str, entity_id: str
+    db: Session, entity_type: str, entity_id: str,
+    model_name: str | None = None,
 ) -> dict:
     """从角色、场景或道具档案创建参考图任务，完成后自动回填参考图。"""
     if entity_type not in ("character", "scene", "prop"):
@@ -234,12 +269,13 @@ def create_job_for_entity(
         progress_message="等待生成",
         prompt=prompt,
         negative_prompt=negative,
+        generation_model=model_name or DEFAULT_IMAGE_MODEL,
         variations=1,
         seed=random.randint(0, 2**31 - 1),
         width=1024,
         height=1024,
-        steps=DEFAULT_STEPS,
-        upscale=2,
+        steps=_default_steps(model_name),
+        upscale=1,
     )
     db.add(job)
     db.commit()
@@ -255,8 +291,9 @@ def create_jobs_for_episode(
     variations: int = DEFAULT_VARIATIONS,
     width: int = DEFAULT_WIDTH,
     height: int = DEFAULT_HEIGHT,
-    steps: int = DEFAULT_STEPS,
-    upscale: int = 2,
+    steps: int | None = None,
+    upscale: int = 1,
+    model_name: str | None = None,
 ) -> dict:
     episode = db.get(Episode, episode_id)
     if not episode:
@@ -265,7 +302,11 @@ def create_jobs_for_episode(
     created, skipped = [], 0
     for shot in shots:
         try:
-            job = create_job_for_shot(db, shot.id, variations, width, height, steps, upscale)
+            job = create_job_for_shot(
+                db, shot.id, variations, width, height,
+                steps if steps is not None else _default_steps(model_name),
+                upscale, model_name
+            )
             created.append(job["id"])
         except HTTPException:
             skipped += 1
@@ -398,6 +439,9 @@ def select_image(db: Session, image_id: str) -> dict:
         {"is_selected": False}
     )
     img.is_selected = True
+    shot = db.get(Shot, img.shot_id)
+    if shot:
+        shot.production_outdated = False
     db.commit()
     db.refresh(img)
     return _image_out(db, img)
@@ -422,13 +466,14 @@ def episode_gallery(db: Session, episode_id: str) -> dict:
             db.query(GenerationJob)
             .filter(
                 GenerationJob.shot_id == shot.id,
+                GenerationJob.target_type == "shot",
                 GenerationJob.status.in_(["pending", "running"]),
             )
             .first()
         )
         last = (
             db.query(GenerationJob)
-            .filter(GenerationJob.shot_id == shot.id)
+            .filter(GenerationJob.shot_id == shot.id, GenerationJob.target_type == "shot")
             .order_by(GenerationJob.created_at.desc())
             .first()
         )
@@ -495,13 +540,14 @@ def regenerate_shot(
     prompt: str | None = None,
     negative_prompt: str | None = None,
     seed: int | None = None,
-    steps: int = DEFAULT_STEPS,
+    steps: int | None = None,
     width: int = DEFAULT_WIDTH,
     height: int = DEFAULT_HEIGHT,
     variations: int = 1,
-    upscale: int = 2,
+    upscale: int = 1,
     character_reference_ids: list[str] | None = None,
     scene_reference_ids: list[str] | None = None,
+    model_name: str | None = None,
 ) -> dict:
     """用自定义 Prompt / 参数 / 参考图重新生成。创建新任务，只新增不覆盖。"""
     shot = get_shot(db, shot_id)
@@ -531,6 +577,11 @@ def regenerate_shot(
     # 参考图覆盖：验证每个 ID 存在且文件未丢失
     ref_override = None
     if character_reference_ids is not None or scene_reference_ids is not None:
+        if len(character_reference_ids or []) > 2 or len(scene_reference_ids or []) > 1:
+            raise HTTPException(
+                status_code=400,
+                detail="Z-Image Omni 最多使用 2 张角色参考图和 1 张场景参考图",
+            )
         for aid in (character_reference_ids or []) + (scene_reference_ids or []):
             asset = db.get(Asset, aid)
             if not asset:
@@ -543,6 +594,8 @@ def regenerate_shot(
                 "scene": scene_reference_ids or [],
             }
         )
+    else:
+        ref_override = _reference_snapshot(entity_linker.generation_context(db, shot_id))
 
     job = GenerationJob(
         project_id=episode.project_id,
@@ -553,11 +606,12 @@ def regenerate_shot(
         progress_message="等待生成",
         prompt=final_prompt,
         negative_prompt=final_negative,
+        generation_model=model_name or DEFAULT_IMAGE_MODEL,
         variations=max(1, min(variations, 4)),
         seed=seed if seed is not None else random.randint(0, 2**31 - 1),
         width=width,
         height=height,
-        steps=max(4, min(steps, 12)),
+        steps=max(4, min(steps if steps is not None else _default_steps(model_name), 32)),
         upscale=upscale,
         reference_override=ref_override,
     )
@@ -609,7 +663,7 @@ def _save_candidate(
                     mime_type="image/png",
                     width=job.width * job.upscale,
                     height=job.height * job.upscale,
-                    generation_model="z-image-turbo-bf16",
+                    generation_model=job.generation_model,
                     prompt=job.prompt,
                 )
                 db.add(asset)
@@ -655,7 +709,7 @@ def _save_entity_reference(
         mime_type="image/png",
         width=job.width * job.upscale,
         height=job.height * job.upscale,
-        generation_model="z-image-turbo-bf16",
+        generation_model=job.generation_model,
         prompt=job.prompt,
     )
     db.add(asset)
@@ -694,43 +748,59 @@ async def run_job(job_id: str, provider) -> None:
             )
             out_dir.mkdir(parents=True, exist_ok=True)
             ref_paths, char_ref_ids, scene_ref_ids = [], [], []
+            # 新任务在创建时已经冻结；历史任务首次执行时补冻结，重试也不再漂移。
+            if job.reference_override is None:
+                context = entity_linker.generation_context(db, job.shot_id)
+                job.reference_override = _reference_snapshot(context)
+                db.commit()
             try:
-                if job.reference_override:
-                    override = json.loads(job.reference_override)
-                    for aid in override.get("character", []):
-                        a = db.get(Asset, aid)
-                        if a and (DATA_DIR / a.file_path).exists():
-                            ref_paths.append(DATA_DIR / a.file_path)
-                            char_ref_ids.append(aid)
-                    for aid in override.get("scene", []):
-                        a = db.get(Asset, aid)
-                        if a and (DATA_DIR / a.file_path).exists():
-                            ref_paths.append(DATA_DIR / a.file_path)
-                            scene_ref_ids.append(aid)
-                else:
-                    ctx = entity_linker.generation_context(db, job.shot_id)
-                    for c in ctx.get("characters", []):
-                        if c.get("reference_image"):
-                            p = DATA_DIR / c["reference_image"]
-                            if p.exists():
-                                ref_paths.append(p)
-                                char_ref_ids.append(c["reference_asset_id"])
-                    scene = ctx.get("scene")
-                    if scene and scene.get("reference_image"):
-                        p = DATA_DIR / scene["reference_image"]
-                        if p.exists():
-                            ref_paths.append(p)
-                            scene_ref_ids.append(scene["reference_asset_id"])
-            except Exception:
-                pass
-            if len(ref_paths) > 1:
-                keep = ref_paths[0]
-                kept_char = char_ref_ids[:1]
-                kept_scene = [] if char_ref_ids else scene_ref_ids[:1]
-                ref_paths, char_ref_ids, scene_ref_ids = [keep], kept_char, kept_scene
+                override = json.loads(job.reference_override)
+            except json.JSONDecodeError as exc:
+                raise RuntimeError("任务参考图快照格式无效，请重新创建生成任务") from exc
+            if not isinstance(override, dict):
+                raise RuntimeError("任务参考图快照格式无效，请重新创建生成任务")
+            for kind, id_list in (
+                ("character", char_ref_ids), ("scene", scene_ref_ids)
+            ):
+                asset_ids = override.get(kind, [])
+                if not isinstance(asset_ids, list):
+                    raise RuntimeError("任务参考图快照格式无效，请重新创建生成任务")
+                for aid in asset_ids:
+                    asset = db.get(Asset, aid)
+                    if not asset:
+                        raise RuntimeError(f"任务冻结的参考素材不存在: {aid}")
+                    path = DATA_DIR / asset.file_path
+                    if not path.is_file():
+                        raise RuntimeError(f"任务冻结的参考素材文件已丢失: {aid}")
+                    ref_paths.append(path)
+                    id_list.append(aid)
         else:
             out_dir = None
             ref_paths, char_ref_ids, scene_ref_ids = [], [], []
+
+        model_id = job.generation_model or DEFAULT_IMAGE_MODEL
+        model_parts = model_id.split(":")
+        family = (
+            "sd15_lcm" if model_id.startswith("fast:sd15:")
+            else model_parts[1] if model_id.startswith("checkpoint:") and len(model_parts) > 1
+            else "z_image"
+        )
+        if family in ("sdxl", "sdxl_turbo", "sd15"):
+            # 普通 Checkpoint 工作流没有参考图输入，明确记录其实际工作流。
+            ref_paths, char_ref_ids, scene_ref_ids = [], [], []
+        job.workflow_name = (
+            "z_image_omni" if family == "z_image" and ref_paths
+            else "sd15_lcm_ipadapter" if family == "sd15_lcm" and ref_paths
+            else family
+        )
+        model_filename = model_id.rsplit(":", 1)[-1]
+        model_hint = "SD 1.5 LCM＋IPAdapter" if family == "sd15_lcm" else "SDXL Turbo" if family == "sdxl_turbo" else next(
+            (label for token, label in (("int8", "INT8"), ("bf16", "BF16"), ("q5", "GGUF Q5"))
+             if token in model_filename.lower()),
+            "GGUF" if model_id.startswith("gguf:") else model_filename,
+        )
+        reference_hint = f"{len(ref_paths)} 张参考图" if ref_paths else "无参考图"
+        db.commit()
 
         def is_cancelled():
             db.expire_all()
@@ -751,7 +821,10 @@ async def run_job(job_id: str, provider) -> None:
                 db.expire_all()
                 job = db.get(GenerationJob, job_id)
             job.current_variation = i + 1
-            job.progress_message = f"第 {i + 1}/{job.variations} 张 · 等待 ComfyUI"
+            job.progress_message = (
+                f"第 {i + 1}/{job.variations} 张 · {model_hint} · "
+                f"{reference_hint} · 等待 ComfyUI"
+            )
             db.commit()
 
             async def on_progress(percent: int, message: str):
@@ -763,7 +836,10 @@ async def run_job(job_id: str, provider) -> None:
                     current.progress or 0,
                     min(95, round((i + percent / 100) / job.variations * 95)),
                 )
-                current.progress_message = f"第 {i + 1}/{job.variations} 张 · {message}"
+                current.progress_message = (
+                    f"第 {i + 1}/{job.variations} 张 · {model_hint} · "
+                    f"{reference_hint} · {message}"
+                )
                 db.commit()
 
             seed = job.seed + i
@@ -773,6 +849,7 @@ async def run_job(job_id: str, provider) -> None:
                 reference_paths=ref_paths,
                 progress_callback=on_progress,
                 cancel_callback=is_cancelled,
+                model_name=job.generation_model,
             )
             if is_cancelled():
                 raise GenerationCancelled()

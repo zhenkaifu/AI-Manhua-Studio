@@ -1,4 +1,7 @@
-from fastapi import APIRouter, Depends
+import asyncio
+
+import httpx
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
@@ -9,11 +12,29 @@ router = APIRouter(tags=["image-generation"])
 
 
 class GenerateRequest(BaseModel):
-    variations: int = Field(default=2, ge=1, le=4)
-    width: int = Field(default=1024, ge=512, le=1536)
-    height: int = Field(default=576, ge=512, le=1536)
-    steps: int = Field(default=6, ge=4, le=12)
-    upscale: int = Field(default=2, ge=1, le=2)
+    variations: int = Field(default=1, ge=1, le=4)
+    width: int = Field(default=512, ge=512, le=1536)
+    height: int = Field(default=288, ge=288, le=1536)
+    steps: int | None = Field(default=None, ge=4, le=32)
+    upscale: int = Field(default=1, ge=1, le=2)
+    model_name: str | None = None
+
+
+class GenerateEntityRequest(BaseModel):
+    model_name: str | None = None
+
+
+@router.get("/image-models")
+async def list_image_models():
+    """Return the models currently exposed by ComfyUI's UNETLoader."""
+    from app.workers import generation_worker
+
+    try:
+        return await generation_worker.available_models()
+    except (OSError, RuntimeError, asyncio.TimeoutError, httpx.HTTPError) as exc:
+        raise HTTPException(
+            status_code=503, detail=f"无法读取本地 ComfyUI 可用模型：{exc}"
+        ) from exc
 
 
 @router.post("/shots/{shot_id}/generate")
@@ -22,22 +43,33 @@ def generate_shot(
 ):
     """为一个分镜创建生成任务（自动读取角色/场景档案构建 Prompt）。"""
     return image_generation_service.create_job_for_shot(
-        db, shot_id, data.variations, data.width, data.height, data.steps, data.upscale
+        db, shot_id, data.variations, data.width, data.height, data.steps,
+        data.upscale, data.model_name,
     )
 
 
 @router.post("/characters/{character_id}/generate")
-def generate_character(character_id: str, db: Session = Depends(get_db)):
+def generate_character(
+    character_id: str,
+    data: GenerateEntityRequest | None = None,
+    db: Session = Depends(get_db),
+):
     """根据角色档案生成设定图，成功后自动设为当前参考图。"""
     return image_generation_service.create_job_for_entity(
-        db, "character", character_id
+        db, "character", character_id, data.model_name if data else None
     )
 
 
 @router.post("/scenes/{scene_id}/generate")
-def generate_scene(scene_id: str, db: Session = Depends(get_db)):
+def generate_scene(
+    scene_id: str,
+    data: GenerateEntityRequest | None = None,
+    db: Session = Depends(get_db),
+):
     """根据场景档案生成场景图，成功后自动设为当前参考图。"""
-    return image_generation_service.create_job_for_entity(db, "scene", scene_id)
+    return image_generation_service.create_job_for_entity(
+        db, "scene", scene_id, data.model_name if data else None
+    )
 
 
 @router.post("/episodes/{episode_id}/generate-all")
@@ -46,7 +78,8 @@ def generate_episode(
 ):
     """为整集所有分镜批量创建生成任务。已有进行中任务的分镜会跳过。"""
     return image_generation_service.create_jobs_for_episode(
-        db, episode_id, data.variations, data.width, data.height, data.steps, data.upscale
+        db, episode_id, data.variations, data.width, data.height, data.steps,
+        data.upscale, data.model_name,
     )
 
 
@@ -100,13 +133,14 @@ class RegenerateRequest(BaseModel):
     prompt: str | None = None
     negative_prompt: str | None = None
     seed: int | None = None
-    steps: int = Field(default=6, ge=4, le=12)
-    width: int = Field(default=1024, ge=512, le=1536)
-    height: int = Field(default=576, ge=512, le=1536)
+    steps: int | None = Field(default=None, ge=4, le=32)
+    width: int = Field(default=512, ge=512, le=1536)
+    height: int = Field(default=288, ge=288, le=1536)
     variations: int = Field(default=1, ge=1, le=4)
-    upscale: int = Field(default=2, ge=1, le=2)
+    upscale: int = Field(default=1, ge=1, le=2)
     character_reference_ids: list[str] | None = None
     scene_reference_ids: list[str] | None = None
+    model_name: str | None = None
 
 
 @router.get("/shots/{shot_id}/prompt")
@@ -142,6 +176,7 @@ def regenerate_shot(
         upscale=data.upscale,
         character_reference_ids=data.character_reference_ids,
         scene_reference_ids=data.scene_reference_ids,
+        model_name=data.model_name,
     )
 
 

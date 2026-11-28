@@ -8,7 +8,8 @@ from sqlalchemy.orm import Session
 
 from app.core.paths import PROJECT_ROOT
 from app.database.models import (
-    Asset, Character, Episode, GenerationJob, ProductionState, Prop, Scene, Shot, ShotImage,
+    Asset, Character, Episode, GenerationJob, ProductionState, Prop, Scene, Shot, ShotEntityLink,
+    ShotImage, ShotVideo,
 )
 from app.providers.llm_provider import get_llm_provider
 from app.services import entity_linker, episode_service, workflow_service
@@ -47,10 +48,11 @@ async def analyze_story(db: Session, project_id: str) -> dict:
     state = workflow_service.get_state(db, project_id, 1)
     data = workflow_service.content(state)
     draft = data.get("story_bible")
-    if not isinstance(draft, dict) or not any(
+    has_index = isinstance(draft, dict) and any(
         str(value).strip() for value in draft.values() if isinstance(value, str)
-    ):
-        raise HTTPException(409, "请先填写故事设定草稿，再获取 AI 建议")
+    )
+    if not str(data.get("original_text", "")).strip() and not has_index:
+        raise HTTPException(409, "请先输入或上传故事设定，再提取创作索引")
     workflow_service.set_status(db, project_id, 1, "AI_GENERATING")
     system = """你是专业中文爽文与漫剧策划。用户是故事设定的最终决策者。
 根据用户 Story Bible 草稿，补全漏洞、人物动机、核心爽点、节奏和长线冲突，给出可执行建议。
@@ -137,18 +139,19 @@ async def generate_episode_plan(db: Session, project_id: str) -> dict:
     # 看到对时间线的影响，审批门禁仍在「审批剧集规划」这一步把关。
     analysis = workflow_service.content(workflow_service.get_state(db, project_id, 1))
     bible = analysis.get("story_bible")
-    if not isinstance(bible, dict) or not any(
+    has_index = isinstance(bible, dict) and any(
         str(value).strip() for value in bible.values() if isinstance(value, str)
-    ):
-        raise HTTPException(409, "请先填写故事设定草稿，再生成剧集规划")
+    )
+    if not str(analysis.get("original_text", "")).strip() and not has_index:
+        raise HTTPException(409, "请先输入或上传故事设定，再生成剧集规划")
     existing = workflow_service.content(workflow_service.get_state(db, project_id, 2))
     existing_events = existing.get("major_events") or []
     existing_episodes = existing.get("episodes") or []
     regenerating = bool(existing_events or existing_episodes)
-    system = """你是中文短剧总策划。先从 Story Bible 提取贯穿全书的大事件与时间线，再据此规划 1-6 集漫剧，每集 60-180 秒。
-大事件是改变故事阶段、人物目标或世界局势的关键节点，不是每集的小冲突。
-只输出合法 JSON：{"major_events":[{"id":"event_1","time_order":1,"time_label":"故事开端/三个月后","title":"","description":"","cause":"","consequence":""}],"episodes":[{"episode_number":1,"title":"", "major_event_ids":["event_1"],"timeline_position":"","source_chapters":[],"main_plot":"","key_characters":[],"main_conflict":"","opening_hook":"","dramatic_highlights":[],"climax":"","cliffhanger":"","scene_requirements":[],"estimated_duration":90}]}
-每集必须关联大事件并明确所处时间线。此时小说章节可能尚未导入，source_chapters 保留为空数组。"""
+    system = """你是中文短剧总策划。先从完整故事设定提取贯穿全书的大事件与时间线，再按故事实际体量规划集数和每集时长。
+大事件是改变故事阶段、人物目标或世界局势的关键节点，不是每集的小冲突。不要为凑集数拆分简单故事，也不要为凑时长增加情节；短故事可以只有一集和几十秒，长故事才使用更多集数和更长篇幅。
+只输出合法 JSON：{"major_events":[{"id":"event_1","time_order":1,"time_label":"故事开端/三个月后","title":"","description":"","cause":"","consequence":""}],"episodes":[{"episode_number":1,"title":"", "major_event_ids":["event_1"],"timeline_position":"","source_chapters":[],"main_plot":"","key_characters":[],"main_conflict":"","opening_hook":"","dramatic_highlights":[],"climax":"","cliffhanger":"","scene_requirements":[],"estimated_duration":0}]}
+estimated_duration 根据本集实际事件、对白和节奏估算，不采用统一默认值。每集必须关联大事件并明确所处时间线。此时小说章节可能尚未导入，source_chapters 保留为空数组。"""
     if regenerating:
         system += "\n用户已有确认或编辑过的大事件与剧集规划，本次因为 Story Bible 更新而重新提取：只调整新设定明确要求改变的内容；未提及的已有大事件必须原样保留（保留原 id），不得删除、改写或调换顺序；已有剧集同样只在必要时调整，新增事件使用新 id。"
     prompt = "以下是用户的创作资料，完整设定原文优先：\n" + json.dumps({"story_bible": analysis.get("story_bible"), "original_text": analysis.get("original_text", "")}, ensure_ascii=False)[:MAX_CONTEXT_CHARS]
@@ -426,6 +429,15 @@ async def _script_source(db: Session, project_id: str, plan: dict, novel: dict) 
     return selected, parts
 
 
+def _estimate_scene_duration(scene: dict) -> int:
+    """按场景内容估算时长：对白约每秒 3.5 字，旁白/内心独白同速，每个情节节拍约 2 秒。"""
+    dialogue_chars = sum(
+        len(str(line.get("line", ""))) for line in scene.get("dialogue", []) if isinstance(line, dict)
+    )
+    narration_chars = len(str(scene.get("narration") or "")) + len(str(scene.get("internal_monologue") or ""))
+    return max(1, round(dialogue_chars / 3.5 + narration_chars / 3.5 + len(scene.get("plot_beats") or []) * 2))
+
+
 async def generate_script(db: Session, project_id: str, episode_id: str) -> dict:
     workflow_service.require_unlocked(db, project_id, 4)
     episode = episode_service.get_episode(db, episode_id)
@@ -434,13 +446,16 @@ async def generate_script(db: Session, project_id: str, episode_id: str) -> dict
     novel = workflow_service.content(workflow_service.get_state(db, project_id, 3)).get("novel", {})
     characters = db.query(Character).filter(Character.project_id == project_id).all()
     system = """你是专业中文小说改编编剧，不是图片提示词生成器。任务是把本集对应的小说内容尽可能完整地保留并转换成可表演、可审核的场景剧本。
-只输出合法 JSON：{"title":"","summary":"","adaptation_notes":"保留了哪些情节、哪些内容因时长做了压缩","scenes":[{"scene_number":1,"duration_seconds":30,"location":"","time_environment":"","characters":[],"narrative":"本场完整叙事：起因、经过、人物行为、心理变化、信息揭示和结果","plot_beats":["按顺序发生的事件"],"character_change":"人物在本场前后的状态与情绪变化","scene_outcome":"本场结束时局面的变化及与下一场的衔接","action":"供后续分镜使用的可见环境、表情、动作和道具描述","dialogue":[{"character":"","line":"","emotion":""}],"internal_monologue":"","narration":"","transition":"","pacing":""}]}
+只输出合法 JSON：{"title":"","summary":"","adaptation_notes":"保留了哪些情节、哪些内容因时长做了压缩","scenes":[{"scene_number":1,"duration_seconds":0,"location":"","time_environment":"","characters":[],"narrative":"本场完整叙事：起因、经过、人物行为、心理变化、信息揭示和结果","plot_beats":["按顺序发生的事件"],"character_change":"人物在本场前后的状态与情绪变化","scene_outcome":"本场结束时局面的变化及与下一场的衔接","action":"供后续分镜使用的可见环境、表情、动作和道具描述","dialogue":[{"character":"","line":"","emotion":""}],"internal_monologue":"","narration":"","transition":"","pacing":""}]}
 narrative 是主体，必须具体讲完每个场景发生什么，不能只写画面气氛或视觉关键词；plot_beats 不遗漏原著中的关键事件、伏笔、信息揭示和反应。
 保留原著事件顺序、因果、人物动机和重要细节。原著台词尽量逐字保留，必须压缩时在 adaptation_notes 说明，不得无说明地大段删除。
 action 只补充可见执行细节，不替代 narrative。不要直接输出镜头、景别、运镜或英文生图提示词。
-每句台词单独放入 dialogue，包含说话人、原文台词和情绪；为每场给出合理时长。"""
+每句台词单独放入 dialogue，包含说话人、原文台词和情绪。场景数量和 duration_seconds 均由实际内容决定，不使用统一默认时长，不为凑时长添加事件、对白、停顿或重复反应。
+时长按本场台词朗读、旁白、可见动作、必要停顿和转场估算；中文对白通常约每秒 3–4 字，短场景可以更短，复杂动作或长对白才增加时长。各场时长应自然衔接并符合本集规划的整体篇幅。
+严禁给所有场景填写相同或统一的时长（例如每场都填 90 秒），严禁把剧集规划里的 estimated_duration 当作场景时长；每个场景的时长必须单独按本场内容估算，不同场景通常应有不同秒数。"""
+    plan_context = {key: value for key, value in plan.items() if key != "estimated_duration"}
     header = json.dumps({
-        "episode_plan": plan,
+        "episode_plan": plan_context,
         "story_bible": analysis.get("story_bible"),
         "story_original_text": analysis.get("original_text", "")[:6000],
         "characters": [{"name": c.name, "personality": c.personality} for c in characters],
@@ -474,9 +489,13 @@ action 只补充可见执行细节，不替代 narrative。不要直接输出镜
             except (TypeError, ValueError):
                 duration = 0
             if duration <= 0:
-                dialogue_chars = sum(len(str(line.get("line", ""))) for line in scene.get("dialogue", []) if isinstance(line, dict))
-                duration = max(8, round(dialogue_chars / 4 + len(scene["narrative"]) / 18))
+                duration = _estimate_scene_duration(scene)
             scene["duration_seconds"] = duration
+        # 保险：模型有时会无视提示，给所有场景填同一个时长（例如规划的 90 秒）。
+        # 两场以上且完全相同时视为无效，按各场内容重新估算。
+        if len(scenes) >= 2 and len({scene["duration_seconds"] for scene in scenes}) == 1:
+            for scene in scenes:
+                scene["duration_seconds"] = _estimate_scene_duration(scene)
         script = {
             "title": title, "summary": summary,
             "source_chapters": [{"id": c.get("id"), "title": c.get("title"), "content": c.get("content", "")} for c in selected_chapters],
@@ -512,14 +531,16 @@ async def generate_storyboard(db: Session, project_id: str, episode_id: str) -> 
     if script_state.status != "APPROVED":
         raise HTTPException(409, "请先审批当前剧集剧本")
     episode = episode_service.get_episode(db, episode_id)
-    system = """你是专业漫剧分镜导演。把已审批剧本转成 8-20 个可生图镜头。
-只输出 JSON：{"shots":[{"id":1,"duration":6,"scene":"","camera":"wide shot/medium shot/close-up/low angle/high angle","characters":[],"action":"","dialogue":"","visual_prompt":"详细英文画面提示词","camera_movement":"","expression":"","narration":"","lighting":"","composition":""}]}
-保留全部关键动作和对白，视觉提示词忠于剧本，不新编人物外观。"""
-    workflow_service.set_status(db, project_id, 6, "AI_GENERATING", episode_id)
     script_data = workflow_service.content(script_state)
+    target_duration = sum(int(scene.get("duration_seconds", 0) or 0) for scene in script_data.get("scenes", []))
+    system = """你是专业漫剧分镜导演。按剧本总时长和情节节拍拆分镜，不设固定镜头数量，不为凑数拆镜。
+只有场景或时间变化、关键信息揭示、明显情绪转折、重要动作或表情需要特写、叙事视角必须改变时才切镜头。同一场连续对话或动作应保留在同一镜头，禁止用重复构图、无意义特写和近似画面增加数量。
+镜头时长必须支持其中对白、旁白和动作的自然呈现，所有镜头 duration 之和应等于剧本总秒数。保留全部关键动作和对白，视觉提示词忠于剧本，不新编人物外观。
+只输出 JSON：{"shots":[{"id":1,"duration":6,"scene":"","camera":"wide shot/medium shot/close-up/low angle/high angle","characters":[],"action":"","dialogue":"","visual_prompt":"详细英文画面提示词","camera_movement":"","expression":"","narration":"","lighting":"","composition":""}]}"""
+    workflow_service.set_status(db, project_id, 6, "AI_GENERATING", episode_id)
     script_lines = [f"标题：{script_data.get('title', episode.title)}", f"梗概：{script_data.get('summary', '')}"]
     for scene in script_data.get("scenes", []):
-        script_lines.append(f"场景 {scene.get('scene_number', '')}，{scene.get('location', '')}，{scene.get('time_environment', '')}")
+        script_lines.append(f"场景 {scene.get('scene_number', '')}，{scene.get('location', '')}，{scene.get('time_environment', '')}，本场 {scene.get('duration_seconds', 0)} 秒")
         script_lines.append(f"角色：{'、'.join(scene.get('characters', [])) if isinstance(scene.get('characters'), list) else scene.get('characters', '')}")
         script_lines.append(f"本场完整叙事：{scene.get('narrative', '')}")
         script_lines.append(f"事件顺序：{json.dumps(scene.get('plot_beats', []), ensure_ascii=False)}")
@@ -533,7 +554,7 @@ async def generate_storyboard(db: Session, project_id: str, episode_id: str) -> 
                 script_lines.append(str(line))
         if scene.get("narration"):
             script_lines.append(f"旁白：{scene['narration']}")
-    prompt = "请把以下已审批剧本改编为 8-20 个连续分镜。保留关键动作和对白，不新编人物外观。\n输出根节点必须是 shots，每个元素包含 id、duration、scene、camera、characters、action、dialogue、visual_prompt。visual_prompt 使用详细英文。\n剧本：\n" + "\n".join(script_lines)[:MAX_CONTEXT_CHARS] + "\n现在输出分镜 JSON，不要复述剧本。"
+    prompt = f"请把以下已审批剧本改编为必要且连续的镜头。剧本总时长为 {target_duration} 秒，镜头数量由实际叙事需要决定，简单故事可以用少量镜头。\n输出根节点必须是 shots，每个元素包含 id、duration、scene、camera、characters、action、dialogue、visual_prompt。visual_prompt 使用详细英文。\n剧本：\n" + "\n".join(script_lines)[:MAX_CONTEXT_CHARS] + "\n现在输出分镜 JSON，不要复述剧本。"
     try:
         result = await get_llm_provider().generate_json(system, prompt)
         if not isinstance(result.get("shots"), list) or not result["shots"]:
@@ -571,6 +592,16 @@ async def generate_storyboard(db: Session, project_id: str, episode_id: str) -> 
                 db.flush()
             item["shot_id"] = shot.id
             output_ids.append(shot.id)
+        stale_ids = [shot.id for number, shot in existing.items() if shot.id not in output_ids]
+        if stale_ids:
+            active_jobs = db.query(GenerationJob).filter(
+                GenerationJob.shot_id.in_(stale_ids), GenerationJob.status.in_(["pending", "running"]),
+            ).count()
+            if active_jobs:
+                raise ValueError("旧镜头仍有排队或生成中的任务，请先停止任务再重新生成")
+            for model in (ShotEntityLink, ShotVideo, ShotImage, GenerationJob):
+                db.query(model).filter(model.shot_id.in_(stale_ids)).delete(synchronize_session=False)
+            db.query(Shot).filter(Shot.id.in_(stale_ids)).delete(synchronize_session=False)
         db.commit()
         await entity_linker.link_episode(db, episode_id)
         result["episode_id"] = episode.id
@@ -727,7 +758,10 @@ def missing_asset_report(db: Session, project_id: str, episode_id: str | None = 
     }
 
 
-def generate_missing_asset_images(db: Session, project_id: str, episode_id: str | None = None, target_ids: list[str] | None = None) -> dict:
+def generate_missing_asset_images(
+    db: Session, project_id: str, episode_id: str | None = None,
+    target_ids: list[str] | None = None, model_name: str | None = None,
+) -> dict:
     workflow_service.require_unlocked(db, project_id, 5)
     from app.services import image_generation_service
     targets = [("character", c) for c in db.query(Character).filter(Character.project_id == project_id, Character.reference_asset_id.is_(None)).all()]
@@ -742,7 +776,11 @@ def generate_missing_asset_images(db: Session, project_id: str, episode_id: str 
     jobs = []
     for kind, entity in targets:
         try:
-            jobs.append(image_generation_service.create_job_for_entity(db, kind, entity.id))
+            jobs.append(
+                image_generation_service.create_job_for_entity(
+                    db, kind, entity.id, model_name
+                )
+            )
         except HTTPException as exc:
             if exc.status_code != 409:
                 raise
@@ -789,8 +827,9 @@ def validate_approval(db: Session, project_id: str, stage: int, episode_id: str 
     if stage == 1:
         data = workflow_service.content(workflow_service.get_state(db, project_id, 1))
         bible = data.get("story_bible") or {}
-        if not all(str(bible.get(key, "")).strip() for key in ("title", "genre", "main_storyline")):
-            raise HTTPException(409, "请填写故事名称、题材类型和故事大致走向")
+        has_index = any(str(value).strip() for value in bible.values() if isinstance(value, str))
+        if not str(data.get("original_text", "")).strip() and not has_index:
+            raise HTTPException(409, "请先输入或上传故事设定；创作索引为选填")
     elif stage == 2:
         plan = workflow_service.content(workflow_service.get_state(db, project_id, 2))
         if not plan.get("major_events"):
@@ -828,7 +867,7 @@ def validate_approval(db: Session, project_id: str, stage: int, episode_id: str 
         missing = []
         for shot in shots:
             selected = db.query(ShotImage).filter(ShotImage.shot_id == shot.id, ShotImage.is_selected.is_(True)).first()
-            if not selected or shot.production_outdated:
+            if not selected:
                 missing.append(shot.shot_index)
         if not shots or missing:
             raise HTTPException(409, f"镜头 {missing} 尚未选择有效定稿图")
