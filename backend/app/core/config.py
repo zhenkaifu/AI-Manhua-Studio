@@ -48,6 +48,23 @@ class Settings(BaseSettings):
     # 上传限制：10 MB，仅常见图片格式
     max_upload_bytes: int = 10 * 1024 * 1024
     allowed_image_types: tuple = ("image/png", "image/jpeg", "image/webp")
+    #: 音频上传限制（整集导出的 BGM）。30 MB 足够 3~5 分钟无损音乐；
+    #: 只接受 FFmpeg 能直接解码的常见容器，避免上传成功却合成失败。
+    max_audio_upload_bytes: int = 30 * 1024 * 1024
+    allowed_audio_types: tuple = (
+        "audio/mpeg",
+        "audio/mp3",
+        "audio/wav",
+        "audio/x-wav",
+        "audio/wave",
+        "audio/ogg",
+        "audio/flac",
+        "audio/x-flac",
+        "audio/aac",
+        "audio/mp4",
+        "audio/m4a",
+        "audio/x-m4a",
+    )
 
     # ------------------------------------------------------------ ComfyUI 地址
     # 本地 ComfyUI 与云端 GPU ComfyUI 走同一套 Provider，只靠这里切换地址。

@@ -92,10 +92,17 @@ def export_config():
 def export_preflight(
     episode_id: str,
     prefer_video: bool = True,
+    bgm_asset_id: str | None = None,
     db: Session = Depends(get_db),
 ):
-    """导出前体检：能否导出、缺哪些素材、预计时长。不创建任务、不写库。"""
-    return episode_export_service.preflight(db, episode_id, prefer_video=prefer_video)
+    """导出前体检：能否导出、缺哪些素材、预计时长、选中 BGM 是否可用。
+
+    不创建任务、不写库；``bgm_asset_id`` 有值时同时校验该音频素材
+    （不存在 / 非音频 / 文件丢失），结果在 ``bgm`` 字段里。
+    """
+    return episode_export_service.preflight(
+        db, episode_id, prefer_video=prefer_video, bgm_asset_id=bgm_asset_id
+    )
 
 
 @router.post("/episodes/{episode_id}/export")

@@ -51,6 +51,7 @@ from app.database.models import (
     ShotVoice,
 )
 from app.providers import ffmpeg_provider as ff
+from app.services import asset_service
 
 #: 整集导出在 ``GenerationJob`` 里的目标类型标记。
 TARGET_TYPE = "export"
@@ -79,11 +80,65 @@ VERSION_RETRY = 5
 
 
 def _asset_path(asset: Asset | None) -> Path | None:
-    """把 Asset 的相对路径解析成真实文件；不存在返回 ``None``（绝不猜测）。"""
-    if asset is None or not asset.file_path:
-        return None
-    path = (data_dir() / asset.file_path).resolve()
-    return path if path.is_file() else None
+    """把 Asset 的相对路径解析成真实文件；不存在返回 ``None``（绝不猜测）。
+
+    统一走 :func:`app.services.asset_service.resolve_asset_file`：那里会校验
+    相对路径必须落在 ``data/`` 之内，避免库里被写入 ``../`` 之类路径后
+    ffmpeg 读到项目外的文件。
+    """
+    return asset_service.resolve_asset_file(asset)
+
+
+# ------------------------------------------------------------------ BGM 校验
+
+
+def resolve_bgm_asset(
+    db: Session, episode: Episode, bgm_asset_id: str | None
+) -> tuple[Asset | None, Path | None]:
+    """校验并解析整集导出的背景音乐素材，返回 ``(Asset, 真实文件路径)``。
+
+    ``bgm_asset_id`` 为空表示「本集不要 BGM」，返回 ``(None, None)``。
+    传入但不可用时**绝不静默降级为无 BGM**——那是用户明确选择的内容，
+    悄悄丢掉会让成片与预期不符，因此逐项给出可操作的中文错误：
+
+    ======================  ======  ====================================
+    情形                    HTTP    提示
+    ======================  ======  ====================================
+    素材 ID 不存在           404    换一个或重新上传
+    素材属于别的项目         404    只能引用本项目素材
+    素材不是音频             400    说明要求 MP3/WAV/...
+    文件已丢失               409    重新上传
+    ======================  ======  ====================================
+    """
+    if not bgm_asset_id:
+        return None, None
+
+    asset = db.get(Asset, bgm_asset_id)
+    if asset is None:
+        raise HTTPException(
+            status_code=404,
+            detail="指定的背景音乐素材不存在，请重新选择或先上传音频素材",
+        )
+    if asset.project_id != episode.project_id:
+        raise HTTPException(
+            status_code=404,
+            detail="指定的背景音乐素材不属于本项目，只能使用本项目上传的音频",
+        )
+    if not asset_service.is_audio_asset(asset):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "指定的素材不是音频文件，无法作为背景音乐；"
+                "请上传 MP3 / WAV / OGG / FLAC / AAC / M4A 音频后再选择"
+            ),
+        )
+    path = _asset_path(asset)
+    if path is None:
+        raise HTTPException(
+            status_code=409,
+            detail="指定的背景音乐文件已丢失，请重新上传音频素材后再导出",
+        )
+    return asset, path
 
 
 def _selected_image(db: Session, shot_id: str) -> ShotImage | None:
@@ -274,14 +329,63 @@ def build_manifest(db: Session, episode: Episode, *, prefer_video: bool = True) 
     }
 
 
-def preflight(db: Session, episode_id: str, *, prefer_video: bool = True) -> dict:
-    """导出前体检：告诉前端「能不能导出、缺什么、预计多长」，不创建任务。"""
+def _bgm_preflight(db: Session, episode: Episode, bgm_asset_id: str | None) -> dict:
+    """体检阶段只描述 BGM 状态，不抛异常（体检接口本身不该 4xx 打断页面）。"""
+    if not bgm_asset_id:
+        return {
+            "asset_id": None,
+            "ok": True,
+            "detail": None,
+            "mime_type": None,
+            "file_size": None,
+        }
+    try:
+        asset, path = resolve_bgm_asset(db, episode, bgm_asset_id)
+    except HTTPException as exc:
+        return {
+            "asset_id": bgm_asset_id,
+            "ok": False,
+            "detail": str(exc.detail),
+            "mime_type": None,
+            "file_size": None,
+        }
+    if asset is None or path is None:  # 理论上不可达：有 id 就一定解析出两者
+        return {
+            "asset_id": bgm_asset_id,
+            "ok": False,
+            "detail": "背景音乐素材解析失败，请重新选择或重新上传音频",
+            "mime_type": None,
+            "file_size": None,
+        }
+    return {
+        "asset_id": asset.id,
+        "ok": True,
+        "detail": None,
+        "mime_type": asset.mime_type,
+        "file_size": path.stat().st_size if path.is_file() else None,
+    }
+
+
+def preflight(
+    db: Session,
+    episode_id: str,
+    *,
+    prefer_video: bool = True,
+    bgm_asset_id: str | None = None,
+) -> dict:
+    """导出前体检：告诉前端「能不能导出、缺什么、预计多长」，不创建任务。
+
+    ``bgm_asset_id`` 有值时顺带校验该素材（不存在 / 非音频 / 文件丢失），
+    结果放进 ``bgm`` 字段，让前端在点「开始合成」之前就给出可操作提示。
+    """
     episode = db.get(Episode, episode_id)
     if not episode:
         raise HTTPException(status_code=404, detail="剧集不存在")
     manifest = build_manifest(db, episode, prefer_video=prefer_video)
     available = _ffmpeg_status()
+    bgm = _bgm_preflight(db, episode, bgm_asset_id)
     return {
+        "bgm": bgm,
         "episode_id": episode.id,
         "episode_title": episode.title,
         "ready": not manifest["missing"] and available["available"],
@@ -405,15 +509,9 @@ def create_job(
             detail=f"还有 {len(manifest['missing'])} 个镜头缺少素材，无法导出：{detail}",
         )
 
-    bgm_path: Path | None = None
-    bgm_asset: Asset | None = None
-    if bgm_asset_id:
-        bgm_asset = db.get(Asset, bgm_asset_id)
-        if not bgm_asset or bgm_asset.project_id != episode.project_id:
-            raise HTTPException(status_code=404, detail="指定的背景音乐素材不存在")
-        bgm_path = _asset_path(bgm_asset)
-        if bgm_path is None:
-            raise HTTPException(status_code=409, detail="指定的背景音乐文件已丢失，请重新上传")
+    # BGM 在选择阶段就做完整校验：ID 不存在 / 属于别的项目 / 不是音频 /
+    # 文件已丢失，都在入队前拒绝，绝不让任务跑到一半才静默没有背景音乐。
+    bgm_asset, bgm_path = resolve_bgm_asset(db, episode, bgm_asset_id)
 
     checked_width = int(width or settings.ffmpeg_width)
     checked_height = int(height or settings.ffmpeg_height)
@@ -432,6 +530,9 @@ def create_job(
         "subtitle_mode": mode,
         "bgm_asset_id": bgm_asset.id if bgm_asset else None,
         "bgm_rel_path": str(bgm_path.relative_to(data_dir())) if bgm_path else None,
+        # 冻结 MIME / 原始文件信息：任务事后可解释「这条 BGM 当时用的是什么」。
+        "bgm_mime_type": (bgm_asset.mime_type if bgm_asset else None),
+        "bgm_file_size": (bgm_path.stat().st_size if bgm_path else None),
         "bgm_volume": float(
             settings.ffmpeg_bgm_volume if bgm_volume is None else bgm_volume
         ),
@@ -565,6 +666,12 @@ def _export_job_out(db: Session, job: GenerationJob) -> dict:
         .order_by(EpisodeExport.version.desc())
         .first()
     )
+    try:
+        frozen = json.loads(job.reference_override or "{}")
+    except json.JSONDecodeError:
+        frozen = {}
+    if not isinstance(frozen, dict):
+        frozen = {}
     return {
         "id": job.id,
         "project_id": job.project_id,
@@ -585,6 +692,8 @@ def _export_job_out(db: Session, job: GenerationJob) -> dict:
         "completed_at": job.completed_at,
         "export_id": export.id if export else None,
         "export_version": export.version if export else None,
+        "bgm_asset_id": frozen.get("bgm_asset_id"),
+        "has_bgm": bool(frozen.get("bgm_rel_path")),
     }
 
 
@@ -749,12 +858,24 @@ def _segment_args(
 
     bgm_index = None
     if config.get("bgm_rel_path"):
-        bgm_path = (data_dir() / config["bgm_rel_path"]).resolve()
-        if bgm_path.is_file():
-            # -stream_loop -1：BGM 比整集短时循环播放，不会中途静音。
-            args += ["-stream_loop", "-1", "-i", str(bgm_path)]
-            bgm_index = inputs
-            inputs += 1
+        # 走到这里 BGM 已由 verify_frozen_bgm 校验过；若仍读不到，说明渲染期间
+        # 被并发删除，此时必须抛错而不是静默跳过（否则成片会莫名没有音乐）。
+        try:
+            bgm_path = asset_service.safe_media_path(
+                data_dir().resolve(), str(config["bgm_rel_path"])
+            )
+        except HTTPException as exc:
+            raise RuntimeError(
+                f"背景音乐路径无效：{exc.detail}，请重新选择 BGM 后导出"
+            ) from None
+        if not bgm_path.is_file():
+            raise RuntimeError(
+                "背景音乐文件在合成过程中丢失，请重新上传音频素材后重新导出"
+            )
+        # -stream_loop -1：BGM 比整集短时循环播放，不会中途静音。
+        args += ["-stream_loop", "-1", "-i", str(bgm_path)]
+        bgm_index = inputs
+        inputs += 1
 
     subtitle_index = None
     if burned and spec.get("subtitle") and font:
@@ -1006,6 +1127,28 @@ def _save_export(
     raise RuntimeError("unreachable")
 
 
+def verify_frozen_bgm(config: dict) -> None:
+    """校验任务快照里冻结的 BGM 文件仍然存在；缺失时抛可操作的中文错误。
+
+    只在「快照确实带了 BGM」时生效：``bgm_rel_path`` 为空表示本集本来就不要
+    背景音乐，属于用户选择，不是异常。路径同样经 ``data_dir()`` 归一化并
+    强制限制在 ``data/`` 内（防止快照被篡改成项目外路径）。
+    """
+    relative = config.get("bgm_rel_path")
+    if not relative:
+        return
+    root = data_dir().resolve()
+    try:
+        path = asset_service.safe_media_path(root, str(relative))
+    except HTTPException as exc:
+        raise RuntimeError(f"背景音乐路径无效：{exc.detail}，请重新选择 BGM 后导出") from None
+    if not path.is_file():
+        raise RuntimeError(
+            "背景音乐文件已丢失（可能被手动移动或删除），"
+            "请重新上传音频素材并在交付面板重新选择 BGM 后再导出"
+        )
+
+
 def run_job(job_id: str) -> None:
     """worker 执行入口（同步阻塞；由 worker 放进线程执行，不占用事件循环）。
 
@@ -1036,6 +1179,9 @@ def run_job(job_id: str) -> None:
         db.commit()
 
         ff.ensure_available()
+        # 快照里的 BGM 在排队期间可能被手动删除：此时**必须**失败并说明原因，
+        # 绝不能让整集「悄悄变成无 BGM」的成片交付出去（用户明确选过音乐）。
+        verify_frozen_bgm(config)
         specs: list[dict] = config["shots"]
         # 以任务快照里冻结的素材降级说明为起点（创建任务时体检的结论），
         # 再叠加本次实际运行中发现的问题；旧任务快照没有该字段时按空处理。
@@ -1164,6 +1310,8 @@ __all__ = [
     "get_job_out",
     "list_exports",
     "preflight",
+    "resolve_bgm_asset",
     "retry_job",
     "run_job",
+    "verify_frozen_bgm",
 ]

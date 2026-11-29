@@ -80,6 +80,14 @@ export const api = {
   listAssets: (pid) => req(`/projects/${pid}/assets`),
   deleteAsset: (id) => req(`/assets/${id}`, { method: "DELETE" }),
   assetFileUrl: (id) => `${API}/assets/${id}/file`,
+  // BGM 音频素材（整集导出用）：上传返回 AudioAssetOut
+  // {id,asset_type,mime_type,file_path,file_size,is_audio,created_at}
+  listAudioAssets: (pid) => req(`/projects/${pid}/audio-assets`),
+  uploadAudioAsset: (pid, file) => {
+    const fd = new FormData();
+    fd.append("file", file);
+    return req(`/projects/${pid}/audio-assets`, { method: "POST", body: fd });
+  },
 
   // Extraction
   extract: (pid, novel) => json("POST", `/projects/${pid}/extract`, { novel }),
@@ -174,8 +182,12 @@ export const api = {
   //   preflight → {ready,missing[],notes[],total_duration,ffmpeg{available,detail}}
   //   export    → {id,version,file_size,duration,width,height,fps,subtitle_mode,notes,file_url,subtitle_url}
   exportConfig: () => req("/export-config"),
-  exportPreflight: (eid, preferVideo = true) =>
-    req(`/episodes/${eid}/export/preflight?prefer_video=${preferVideo ? "true" : "false"}`),
+  // preflight 现在还会返回 bgm: {asset_id, ok, detail, mime_type, file_size}
+  exportPreflight: (eid, preferVideo = true, bgmAssetId = "") => {
+    const params = new URLSearchParams({ prefer_video: preferVideo ? "true" : "false" });
+    if (bgmAssetId) params.set("bgm_asset_id", bgmAssetId);
+    return req(`/episodes/${eid}/export/preflight?${params.toString()}`);
+  },
   createExport: (eid, data = {}) => json("POST", `/episodes/${eid}/export`, data),
   listExports: (eid) => req(`/episodes/${eid}/exports`),
   exportJob: (jid) => req(`/episode-export-jobs/${jid}`),
