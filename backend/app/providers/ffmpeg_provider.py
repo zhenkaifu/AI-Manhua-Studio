@@ -198,6 +198,31 @@ def parse_probe_json(payload: str) -> MediaInfo:
     return info
 
 
+def probe_media(path: Path | str) -> tuple[MediaInfo | None, str | None]:
+    """探测媒体文件，**永不抛异常**：返回 ``(信息, 失败原因)``。
+
+    为什么需要这一层：
+        配音等「旁路」信息不该让主流程失败。合成音频已经落盘，ffprobe 缺失
+        或文件损坏只应导致「时长未知」，而不是把整个配音任务标记为失败。
+        因此把 :func:`probe` 的中文异常收敛成第二个返回值，调用方可以原样
+        展示给用户（或写进任务阶段文案），绝不猜测时长。
+    """
+    try:
+        return probe(path), None
+    except (FFmpegError, OSError, ValueError) as exc:
+        return None, str(exc) or "ffprobe 无法读取该媒体文件的时长"
+
+
+def probe_duration(path: Path | str) -> float | None:
+    """返回媒体文件的真实时长（秒）；探测失败返回 ``None``（**绝不猜测**）。
+
+    这是配音时长写回、镜头时长同步、整集导出共用的唯一探测入口，
+    统一走 :func:`ffprobe_bin`（可用 ``FFMPEG_PROBE_BIN`` 覆盖）。
+    """
+    info, _ = probe_media(path)
+    return info.duration if info else None
+
+
 def parse_frame_rate(value: str | None) -> float | None:
     """把 ``"30000/1001"`` 解析成 ``29.97``；无法解析返回 ``None``。"""
     if not value or "/" not in str(value):
@@ -671,6 +696,8 @@ __all__ = [
     "parse_duration",
     "parse_frame_rate",
     "parse_probe_json",
+    "probe_duration",
+    "probe_media",
     "probe",
     "render_subtitle_png",
     "resolve_subtitle_font",

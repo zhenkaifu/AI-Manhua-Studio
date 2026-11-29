@@ -15,8 +15,6 @@ from __future__ import annotations
 
 import json
 import re
-import shutil
-import subprocess
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -27,8 +25,18 @@ from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
-from app.core.paths import data_dir
-from app.database.models import Asset, Episode, GenerationJob, Shot, ShotVoice
+from app.core.paths import data_dir, projects_dir
+from app.database.models import (
+    Asset,
+    Episode,
+    GenerationJob,
+    ProductionState,
+    Shot,
+    ShotImage,
+    ShotVideo,
+    ShotVoice,
+)
+from app.providers import ffmpeg_provider
 from app.providers.base import ProviderUnavailable, normalize_voice_options
 from app.providers.tts_provider import (
     builtin_voices,
@@ -47,8 +55,46 @@ CANCEL_MARKER = "GENERATION_CANCELLED_BY_USER"
 #: 台词里常见的说话人前缀：``角色名：台词`` / ``角色名: 台词``。
 _SPEAKER_RE = re.compile(r"^\s*([^：:\n]{1,24})\s*[：:]\s*(.+)$", re.DOTALL)
 
-#: ffprobe 单次探测超时（秒）。只读本地文件，失败不阻塞主流程。
-_FFPROBE_TIMEOUT = 10
+#: 配音末尾留给观众的停顿（秒），与整集导出的 ``VOICE_TAIL_PADDING`` 保持一致。
+#: 「建议镜头时长 = 配音时长 + 该值」，保证成片里台词不被硬切。
+VOICE_TAIL_PADDING = 0.35
+
+#: 镜头时长允许的误差（秒）。小于该差值视为「已同步」，避免 0.1 秒抖动反复改写。
+#: 注：``Shot.duration`` 是整数列，同步写回按整秒步进，1 秒最小差值天然大于
+#: 该容差，因此它主要供前端展示与人工核对，不影响写回判定。
+DURATION_SYNC_TOLERANCE = 0.25
+
+#: 音频容器扩展名 / MIME 映射。
+#: Provider 决定真实容器（Edge-TTS 输出 mp3，部分离线引擎输出 wav），
+#: 落盘文件名与 ``Asset.mime_type`` 必须跟随真实格式，否则
+#: 「ffprobe 实测时长 + 声明格式不一致」会让播放器和后续合成产生误判。
+AUDIO_FORMATS: dict[str, tuple[str, str]] = {
+    "mp3": (".mp3", "audio/mpeg"),
+    "mpeg": (".mp3", "audio/mpeg"),
+    "wav": (".wav", "audio/wav"),
+    "wave": (".wav", "audio/wav"),
+    "ogg": (".ogg", "audio/ogg"),
+    "opus": (".opus", "audio/ogg"),
+    "flac": (".flac", "audio/flac"),
+    "aac": (".aac", "audio/aac"),
+    "m4a": (".m4a", "audio/mp4"),
+}
+
+#: 无法识别格式时的兜底（与历史行为一致：Edge-TTS 默认产出 mp3）。
+DEFAULT_AUDIO_FORMAT = ("mp3", ".mp3", "audio/mpeg")
+
+
+def audio_container(audio_format: str | None) -> tuple[str, str]:
+    """把 Provider 声明的音频格式映射成 ``(扩展名, MIME)``，未知格式走 mp3 兜底。
+
+    只做纯字符串映射，不探测文件，便于单测。
+    """
+    key = (audio_format or "").strip().lower().lstrip(".")
+    if key in AUDIO_FORMATS:
+        suffix, mime = AUDIO_FORMATS[key]
+        return suffix, mime
+    _name, suffix, mime = DEFAULT_AUDIO_FORMAT
+    return suffix, mime
 
 
 class GenerationCancelled(Exception):
@@ -80,35 +126,13 @@ def split_speaker(dialogue: str | None) -> tuple[str | None, str]:
 
 
 def ffprobe_duration(path: Path) -> float | None:
-    """用本地 ffprobe 读取音频真实时长；任何失败都返回 ``None``（绝不猜测）。
+    """用 ffprobe 读取音频真实时长；任何失败都返回 ``None``（绝不猜测）。
 
-    ffprobe 缺失或文件损坏时不影响配音本身，只是后续音画同步需要人工确认。
+    实现统一收敛在 :func:`app.providers.ffmpeg_provider.probe_duration`：
+    ``app/services/`` 不直接调用子进程，也复用 ``FFMPEG_PROBE_BIN`` 配置。
+    ffprobe 缺失或文件损坏时不影响配音本身，只是音画同步需要人工确认。
     """
-    if not shutil.which("ffprobe"):
-        return None
-    try:
-        result = subprocess.run(
-            [
-                "ffprobe", "-v", "error",
-                "-show_entries", "format=duration",
-                "-of", "default=noprint_wrappers=1:nokey=1",
-                str(path),
-            ],
-            capture_output=True,
-            text=True,
-            timeout=_FFPROBE_TIMEOUT,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return None
-    raw = (result.stdout or "").strip()
-    if result.returncode != 0 or not raw:
-        return None
-    try:
-        value = float(raw.splitlines()[0])
-    except (TypeError, ValueError):
-        return None
-    return round(value, 3) if value > 0 else None
+    return ffmpeg_provider.probe_duration(path)
 
 
 def _voice_config(job: GenerationJob) -> dict:
@@ -173,6 +197,166 @@ def _voice_out(db: Session, voice: ShotVoice) -> dict:
         "mime_type": asset.mime_type if asset else "audio/mpeg",
         "created_at": voice.created_at,
     }
+
+
+# ------------------------------------------------------------ 时长同步计算
+
+def _selected_voice(db: Session, shot_id: str) -> tuple[ShotVoice | None, bool]:
+    """取该分镜用于展示/同步的配音版本：优先人工选定，否则退到最新版本。
+
+    返回 ``(voice, fell_back)``。回退时调用方必须显式标注，绝不能把
+    「没选定稿、临时用最新版」伪装成「已定稿配音」。
+    """
+    voice = (
+        db.query(ShotVoice)
+        .filter(ShotVoice.shot_id == shot_id, ShotVoice.is_selected.is_(True))
+        .first()
+    )
+    if voice is not None:
+        return voice, False
+    latest = (
+        db.query(ShotVoice)
+        .filter(ShotVoice.shot_id == shot_id)
+        .order_by(ShotVoice.created_at.desc(), ShotVoice.id.desc())
+        .first()
+    )
+    return latest, latest is not None
+
+
+def _suggest_duration(voice_duration: float | None) -> float | None:
+    """建议镜头时长 = 配音真实时长 + 尾部停顿；无实测时长时返回 ``None``。
+
+    绝不按字符数估算：猜测出来的时长会直接改写作者剧本，代价太高。
+    """
+    if not voice_duration or voice_duration <= 0:
+        return None
+    return round(float(voice_duration) + VOICE_TAIL_PADDING, 3)
+
+
+def _suggest_shot_duration(suggested: float | None) -> int | None:
+    """把建议秒数取整成可写入 ``Shot.duration`` 的整数（最少 1 秒）。
+
+    为什么要单独给出整数：``shots.duration`` 是 INTEGER 列，写回时必须取整。
+    如果用浮点建议值判断「是否需要同步」，取整后残留的零点几秒会让
+    ``needs_sync`` 永远为真，同步按钮就会变成「点了没反应」的假按钮。
+    因此对齐判断一律以这个**实际会被写入的整数**为准。
+
+    为什么用「四舍五入」而不是 Python 内建 ``round``：``round`` 采用银行家
+    舍入，``round(2.5) == 2``，会把 1.8 秒台词算成 2 秒、2.5 秒台词压进
+    2 秒镜头里，直接造成台词被切。这里显式向上进位，宁可长一点也不截断人声。
+
+    ``DURATION_SYNC_TOLERANCE`` 的 0.25 秒抖动被**整秒步进自然吸收**：
+    两个整数比较的最小非零差值是 1 秒，永远大于 0.25 秒，因此不需要再加
+    额外偏移量。该常量对外暴露，用于前端展示与人工核对。
+    """
+    if suggested is None:
+        return None
+    value = float(suggested)
+    return max(1, int(value + 0.5))
+
+
+def shot_timing(shot: Shot, voice: ShotVoice | None, fell_back: bool = False) -> dict:
+    """计算单个镜头的「配音时长 ↔ 镜头时长」对齐情况（纯函数，便于单测）。
+
+    返回值里每个数字都有明确出处：
+        * ``voice_duration``         —— ``ShotVoice.duration``，由 ffprobe 实测；
+        * ``suggested_duration``     —— 配音实测时长 + :data:`VOICE_TAIL_PADDING`（浮点）；
+        * ``suggested_shot_duration`` —— 取整后的建议镜头时长，即同步会写入的值；
+        * ``duration_delta``         —— ``suggested_shot_duration - shot.duration``
+          （**正数代表需要拉长镜头**，负数代表镜头有余量）；
+        * ``needs_sync``             —— 当前时长与建议整数时长不一致。
+
+    没有实测时长时以上字段全为 ``None`` / ``False``，绝不按字数估算。
+    """
+    planned = int(shot.duration or 0)
+    voice_duration = float(voice.duration) if (voice and voice.duration) else None
+    suggested = _suggest_duration(voice_duration)
+    suggested_int = _suggest_shot_duration(suggested)
+    delta = round(float(suggested_int - planned), 3) if suggested_int is not None else None
+    return {
+        "shot_id": shot.id,
+        "shot_index": shot.shot_index,
+        "shot_duration": planned,
+        "voice_id": voice.id if voice else None,
+        "voice_version": voice.version if voice else None,
+        "voice_duration": voice_duration,
+        "suggested_duration": suggested,
+        "suggested_shot_duration": suggested_int,
+        "duration_delta": delta,
+        "needs_sync": bool(suggested_int is not None and suggested_int != planned),
+        "voice_is_selected": bool(voice.is_selected) if voice else False,
+        "voice_fell_back": bool(fell_back),
+    }
+
+
+def _shot_has_downstream(db: Session, shot_id: str) -> bool:
+    """该镜头是否已有下游产物（图片/视频）。有产物时改时长需要提示复核。"""
+    if db.query(ShotImage.id).filter(ShotImage.shot_id == shot_id).first():
+        return True
+    if db.query(ShotVideo.id).filter(ShotVideo.shot_id == shot_id).first():
+        return True
+    return False
+
+
+def apply_timing(db: Session, shot: Shot, timing: dict, dry_run: bool = True) -> dict:
+    """把建议时长写回 ``Shot.duration``（``dry_run=True`` 时只预览不落库）。
+
+    安全策略：
+        * 只在有 ffprobe 实测时长时才写，绝不按估算值改写剧本；
+        * 与建议整数时长一致时视为「已同步」，不重复写库（幂等）；
+        * 已有图片/视频产物时把 ``production_outdated`` 置为 ``True``，
+          提示用户下游需要复核，而不是静默让成片与剧本不一致；
+        * **不删除、不覆盖**任何图片/视频/配音版本，只改镜头时长这一个整数。
+    """
+    planned = int(shot.duration or 0)
+    suggested = timing.get("suggested_duration")
+    final = timing.get("suggested_shot_duration")
+    if final is None:
+        final = _suggest_shot_duration(suggested)
+    result = {
+        **timing,
+        "previous_duration": planned,
+        "new_duration": final,
+        "applied": False,
+        "dry_run": bool(dry_run),
+        "skipped_reason": None,
+    }
+    if final is None:
+        result["skipped_reason"] = "该镜头还没有实测配音时长，无法计算建议时长"
+        return result
+    if final == planned:
+        result["skipped_reason"] = "镜头时长与配音建议时长已一致，无需修改"
+        return result
+    if dry_run:
+        # 预览模式：明确告知「将会」改成多少，但不落库。
+        # 必须给出原因文案：否则整集逐镜列表里这一行会变成「无原因的空行」，
+        # 用户无法区分「预览未写入」与「被静默跳过」。
+        result["skipped_reason"] = (
+            f"预览未写入：镜头时长将从 {planned} 秒改为 {final} 秒，"
+            "确认后再执行同步"
+        )
+        return result
+
+    shot.duration = final
+    if _shot_has_downstream(db, shot.id):
+        shot.production_outdated = True
+        result["marked_outdated"] = True
+    db.commit()
+    db.refresh(shot)
+    result.update(
+        {
+            "applied": shot.duration == final,
+            "shot_duration": shot.duration,
+            "needs_sync": False,
+            "duration_delta": 0.0,
+        }
+    )
+    return result
+
+
+def _timing_row(db: Session, shot: Shot) -> tuple[dict, ShotVoice | None]:
+    voice, fell_back = _selected_voice(db, shot.id)
+    return shot_timing(shot, voice, fell_back), voice
 
 
 def _active_job(db: Session, shot_id: str) -> GenerationJob | None:
@@ -394,6 +578,8 @@ def list_shot_voices(db: Session, shot_id: str) -> dict:
     )
     active = _active_job(db, shot_id)
     last = _last_job(db, shot_id)
+    selected, fell_back = _selected_voice(db, shot_id)
+    timing, _ = _timing_row(db, shot)
     return {
         "shot_id": shot_id,
         # 供前端直接发起「整集配音」，无需再猜剧集归属
@@ -404,12 +590,19 @@ def list_shot_voices(db: Session, shot_id: str) -> dict:
         "default_text": line,
         "default_voice": default_voice(),
         "voices": [_voice_out(db, v) for v in voices],
-        "selected_voice_id": next((v.id for v in voices if v.is_selected), None),
+        "selected_voice_id": selected.id if (selected and selected.is_selected) else None,
         "active_job": _job_out(active, db) if active else None,
         "last_job_status": last.status if last else None,
         "last_job_error": (
             last.error_message if last and last.status == "failed" else None
         ),
+        # 「配音时长同步至镜头时长」所需字段（真实实测值，不估算）
+        "timing": timing,
+        "voice_duration": timing["voice_duration"],
+        "suggested_duration": timing["suggested_duration"],
+        "suggested_shot_duration": timing["suggested_shot_duration"],
+        "duration_delta": timing["duration_delta"],
+        "needs_sync": timing["needs_sync"],
     }
 
 
@@ -424,6 +617,13 @@ def episode_voices(db: Session, episode_id: str) -> dict:
     )
     items = []
     total_duration = 0.0
+    voiced_count = 0
+    needs_sync_count = 0
+    suggested_total = 0.0
+    #: 有实测配音的镜头时长之和（用于「参考配音总长 vs 剧本总长」对照）
+    shot_total = 0
+    #: 全剧集镜头时长之和（交付/成片时长口径，前端不要与上一个混用）
+    episode_total = 0
     for shot in shots:
         speaker, line = split_speaker(shot.dialogue)
         voices = (
@@ -434,6 +634,18 @@ def episode_voices(db: Session, episode_id: str) -> dict:
         if selected and selected.duration:
             total_duration += selected.duration
         active = _active_job(db, shot.id)
+        timing, _ = _timing_row(db, shot)
+        if timing["voice_duration"]:
+            voiced_count += 1
+        if timing["needs_sync"]:
+            needs_sync_count += 1
+        planned = int(shot.duration or 0)
+        episode_total += planned
+        if timing["suggested_duration"] is not None:
+            suggested_total += timing["suggested_duration"]
+            # 只累计「有实测配音」的镜头，与 suggested_total_duration 同口径，
+            # 否则 1 个镜头有配音、9 个没有时，两个总数会莫名其妙地不相等。
+            shot_total += planned
         items.append(
             {
                 "shot_id": shot.id,
@@ -446,6 +658,13 @@ def episode_voices(db: Session, episode_id: str) -> dict:
                 "voices": [_voice_out(db, v) for v in voices],
                 "selected_voice_id": selected.id if selected else None,
                 "active_job": _job_out(active, db) if active else None,
+                # 与 /shots/{id}/voices 完全一致的字段，前端可复用同一套展示
+                "timing": timing,
+                "voice_duration": timing["voice_duration"],
+                "suggested_duration": timing["suggested_duration"],
+                "suggested_shot_duration": timing["suggested_shot_duration"],
+                "duration_delta": timing["duration_delta"],
+                "needs_sync": timing["needs_sync"],
             }
         )
     return {
@@ -454,6 +673,115 @@ def episode_voices(db: Session, episode_id: str) -> dict:
         "default_voice": default_voice(),
         "shots": items,
         "selected_total_duration": round(total_duration, 3),
+        # 时长同步汇总：前端据此显示「N 个镜头建议同步」，不需要自己算
+        "voiced_count": voiced_count,
+        "needs_sync_count": needs_sync_count,
+        "suggested_total_duration": round(suggested_total, 3),
+        # 两个总数口径不同，命名必须自解释，前端不可互换使用：
+        #   * shot_total_duration   —— 仅「已配音」镜头的剧本时长之和；
+        #   * episode_total_duration —— 整集全部镜头的剧本时长之和。
+        "shot_total_duration": shot_total,
+        "episode_total_duration": episode_total,
+        "timing_tolerance": DURATION_SYNC_TOLERANCE,
+        "voice_tail_padding": VOICE_TAIL_PADDING,
+    }
+
+
+def shot_timing_overview(db: Session, shot_id: str) -> dict:
+    """单镜头「配音时长 ↔ 镜头时长」总览。
+
+    前端「配音时长同步至镜头时长」卡片直接消费本结构：所有数字都来自
+    ``ShotVoice.duration``（ffprobe 实测）与 ``Shot.duration``，无可估算字段。
+    """
+    shot = get_shot(db, shot_id)
+    timing, voice = _timing_row(db, shot)
+    return {
+        **timing,
+        "episode_id": shot.episode_id,
+        "dialogue": shot.dialogue,
+        "speaker": split_speaker(shot.dialogue)[0],
+        "voice_tail_padding": VOICE_TAIL_PADDING,
+        "timing_tolerance": DURATION_SYNC_TOLERANCE,
+        # 时长为未知时给出可操作提示，而不是显示 0 秒
+        "notice": (
+            ("该镜头还没有可用配音，请先生成配音再同步时长"
+             if voice is None
+             else "配音已完成但未能读出时长，请检查 ffprobe 是否可用")
+            if timing["voice_duration"] is None
+            else None
+        ),
+    }
+
+
+def episode_timing_overview(db: Session, episode_id: str) -> dict:
+    """整集每个镜头的配音时长、建议时长与差值，附汇总。"""
+    overview = episode_voices(db, episode_id)
+    return {
+        "episode_id": overview["episode_id"],
+        "title": overview["title"],
+        "timing_tolerance": overview["timing_tolerance"],
+        "voice_tail_padding": overview["voice_tail_padding"],
+        "voiced_count": overview["voiced_count"],
+        "needs_sync_count": overview["needs_sync_count"],
+        "suggested_total_duration": overview["suggested_total_duration"],
+        "shot_total_duration": overview["shot_total_duration"],
+        "episode_total_duration": overview["episode_total_duration"],
+        "shots": [
+            {
+                "shot_id": item["shot_id"],
+                "shot_index": item["shot_index"],
+                "dialogue": item["dialogue"],
+                "speaker": item["speaker"],
+                **item["timing"],
+            }
+            for item in overview["shots"]
+        ],
+    }
+
+
+def sync_shot_duration(db: Session, shot_id: str, dry_run: bool = True) -> dict:
+    """把配音实测时长同步（写回）到镜头时长；默认 ``dry_run`` 只预览。
+
+    为什么默认预览：镜头时长会牵动剧本、分镜图与视频，静默改写风险太高。
+    前端先拿到「将会从 4 秒变成 6 秒」的确切数字，再由用户显式确认。
+    """
+    shot = get_shot(db, shot_id)
+    timing, _ = _timing_row(db, shot)
+    result = apply_timing(db, shot, timing, dry_run=dry_run)
+    if not dry_run and result["applied"]:
+        # 应用后镜头时长已变，重新算一次对齐情况返回给前端
+        refreshed, _ = _timing_row(db, db.get(Shot, shot_id) or shot)
+        result["timing"] = refreshed
+    return result
+
+
+def sync_episode_durations(db: Session, episode_id: str, dry_run: bool = True) -> dict:
+    """整集时长同步：只处理「有实测配音且需要调整」的镜头，逐条给出原因。
+
+    不会因为某一镜头缺配音/缺时长而中断整批；每条结果都带
+    ``skipped_reason`` 或 ``applied``，前端可逐镜展示，绝不静默跳过。
+    """
+    episode = db.get(Episode, episode_id)
+    if not episode:
+        raise HTTPException(status_code=404, detail="剧集不存在")
+    shots = (
+        db.query(Shot).filter(Shot.episode_id == episode_id)
+        .order_by(Shot.shot_index).all()
+    )
+    results, applied, skipped = [], [], []
+    for shot in shots:
+        timing, _ = _timing_row(db, shot)
+        item = apply_timing(db, shot, timing, dry_run=dry_run)
+        results.append(item)
+        (skipped if not item["applied"] else applied).append(item["shot_id"])
+    return {
+        "episode_id": episode_id,
+        "dry_run": bool(dry_run),
+        "shots": results,
+        "applied_shot_ids": applied,
+        "skipped_shot_ids": skipped,
+        "applied_count": len(applied),
+        "skipped_count": len(skipped),
     }
 
 
@@ -529,15 +857,22 @@ def retry_job(db: Session, job_id: str) -> dict:
 
 def _save_version(
     db: Session, job: GenerationJob, config: dict, path: Path, filename: str,
-    audio: bytes, max_retries: int = 5,
-) -> ShotVoice:
-    """落盘 + 分配版本号 + 入库，统一在一个事务里；唯一索引兜底并发。
+    audio: bytes, max_retries: int = 5, mime_type: str = "audio/mpeg",
+) -> tuple[ShotVoice, float | None]:
+    """落盘 + 实测时长 + 分配版本号 + 入库，统一在一个事务里；唯一索引兜底并发。
 
     版本号只增不改；只有「该分镜尚无选中版本」时才把新版本设为选中，
     避免重新生成静默顶掉用户已选定的配音。
+
+    返回值 ``(voice, measured_duration)``：时长在**同一个事务**里由 ffprobe
+    实测后写入 ``ShotVoice.duration``，探测失败写 ``None``（绝不猜测），
+    这样「时长同步」接口读到的永远是真实数据。
     """
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(audio)  # 先落盘：已成功合成的音频永不丢失
+
+    # 只探测一次：既写进版本记录，也用于任务阶段文案（真实数据，不估算）
+    measured = ffprobe_duration(path)
 
     rel_path = path.relative_to(data_dir())
     for attempt in range(max_retries):
@@ -553,7 +888,8 @@ def _save_version(
                     project_id=job.project_id,
                     asset_type="shot_voice",
                     file_path=str(rel_path),
-                    mime_type="audio/mpeg",
+                    # MIME 跟随 Provider 的真实容器，不写死 audio/mpeg
+                    mime_type=mime_type,
                     width=None,
                     height=None,
                     generation_model=config.get("voice"),
@@ -581,13 +917,13 @@ def _save_version(
                     rate=config.get("rate") or "+0%",
                     pitch=config.get("pitch") or "+0Hz",
                     volume=config.get("volume") or "+0%",
-                    duration=ffprobe_duration(path),
+                    duration=measured,
                     is_selected=not has_selected,
                 )
                 db.add(voice)
                 db.flush()
             db.commit()
-            return voice
+            return voice, measured
         except (IntegrityError, OperationalError):
             # 版本号唯一冲突 / SQLite 写锁竞争：回滚后重试，音频已在磁盘不会丢
             db.rollback()
@@ -660,12 +996,18 @@ async def run_job(job_id: str, provider=None) -> None:
         if is_cancelled():
             return
 
-        filename = f"voice_{uuid.uuid4().hex[:12]}.mp3"
+        # 扩展名跟随 Provider 声明的真实容器（Edge-TTS=mp3，离线引擎可能是 wav）。
+        # 写死 .mp3 会让 ffprobe 实测出的时长与文件格式对不上，播放器与
+        # 后续整集合成都会受影响。
+        suffix, mime_type = audio_container(getattr(result, "audio_format", None))
+        filename = f"voice_{uuid.uuid4().hex[:12]}{suffix}"
         path = (
-            data_dir() / "projects" / job.project_id / "voices"
+            projects_dir() / job.project_id / "voices"
             / job.shot_id / filename
         )
-        voice = _save_version(db, job, config, path, filename, result.audio)
+        voice, measured = _save_version(
+            db, job, config, path, filename, result.audio, mime_type=mime_type
+        )
 
         db.expire_all()
         job = db.get(GenerationJob, job_id)
@@ -674,7 +1016,14 @@ async def run_job(job_id: str, provider=None) -> None:
         job.result_asset_id = voice.asset_id
         job.status = "completed"
         job.progress = 100
-        job.progress_message = f"配音完成（版本 {voice.version}）"
+        if measured:
+            job.progress_message = (
+                f"配音完成（版本 {voice.version}，实测时长 {measured:.2f} 秒）"
+            )
+        else:
+            job.progress_message = (
+                f"配音完成（版本 {voice.version}，ffprobe 未能读出时长）"
+            )
         job.completed_at = datetime.now(timezone.utc)
         db.commit()
     except Exception as exc:
@@ -703,11 +1052,18 @@ async def run_job(job_id: str, provider=None) -> None:
 
 
 __all__ = [
+    "AUDIO_FORMATS",
     "CANCEL_MARKER",
+    "DEFAULT_AUDIO_FORMAT",
+    "DURATION_SYNC_TOLERANCE",
     "TARGET_TYPE",
+    "VOICE_TAIL_PADDING",
+    "apply_timing",
+    "audio_container",
     "cancel_job",
     "create_job",
     "create_jobs_for_episode",
+    "episode_timing_overview",
     "episode_voices",
     "ffprobe_duration",
     "get_voice",
@@ -719,6 +1075,10 @@ __all__ = [
     "retry_job",
     "run_job",
     "select_voice",
+    "shot_timing",
+    "shot_timing_overview",
     "split_speaker",
+    "sync_episode_durations",
+    "sync_shot_duration",
 ]
 

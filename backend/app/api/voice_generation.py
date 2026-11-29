@@ -17,7 +17,14 @@ from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.database.connection import get_db
 from app.providers.base import ProviderUnavailable
+from app.schemas.voice import (
+    DurationSyncResult,
+    EpisodeDurationSyncOut,
+    EpisodeVoiceTimingOut,
+    ShotVoiceTimingOut,
+)
 from app.services import voice_generation_service
+from app.services.episode_service import get_shot
 
 router = APIRouter(tags=["voice-generation"])
 
@@ -165,6 +172,85 @@ def cancel_voice_job(job_id: str, db: Session = Depends(get_db)):
 @router.post("/voice-jobs/{job_id}/retry")
 def retry_voice_job(job_id: str, db: Session = Depends(get_db)):
     return voice_generation_service.retry_job(db, job_id)
+
+
+# ------------------------------------------------- 配音时长 ↔ 镜头时长同步
+
+
+def _timing_service_call(action, *args, **kwargs):
+    """把 service 的已知异常翻译成可操作的中文 ``HTTPException``。
+
+    ``app/api/`` 不写业务逻辑，只负责把已知异常转成语义正确的状态码：
+    分镜不存在 → 404；其它未预期异常 → 500 并带上中文说明，绝不返回英文堆栈。
+    """
+    try:
+        return action(*args, **kwargs)
+    except HTTPException:
+        raise
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@router.get("/shots/{shot_id}/voice-timing", response_model=ShotVoiceTimingOut)
+def shot_voice_timing(shot_id: str, db: Session = Depends(get_db)):
+    """单镜头：实测配音时长、建议镜头时长与两者差值。
+
+    所有数字都来自 ffprobe 实测；没有配音或探测失败时字段为 ``null``，
+    并在 ``notice`` 里给出可操作提示，前端不得显示 0 秒冒充真实值。
+    """
+    get_shot(db, shot_id)  # 分镜不存在时抛出 404 中文提示
+    return _timing_service_call(
+        voice_generation_service.shot_timing_overview, db, shot_id
+    )
+
+
+@router.get("/episodes/{episode_id}/voice-timing", response_model=EpisodeVoiceTimingOut)
+def episode_voice_timing(episode_id: str, db: Session = Depends(get_db)):
+    """整集逐镜配音时长与建议镜头时长，附「N 个镜头建议同步」汇总。"""
+    return _timing_service_call(
+        voice_generation_service.episode_timing_overview, db, episode_id
+    )
+
+
+@router.post("/shots/{shot_id}/voice-duration/sync", response_model=DurationSyncResult)
+def sync_shot_voice_duration(
+    shot_id: str,
+    apply: bool = Query(
+        default=False,
+        description="true 才真正写回镜头时长；默认 false 只预览「将会变成多少」",
+    ),
+    db: Session = Depends(get_db),
+):
+    """把配音实测时长同步到镜头时长（默认只预览，``apply=true`` 才落库）。
+
+    写回是**显式动作**：不会因为生成了配音就静默改写作者剧本。
+    已有图片/视频产物时会同时把镜头标记为「下游需复核」（``marked_outdated``）。
+    """
+    get_shot(db, shot_id)
+    payload = _timing_service_call(
+        voice_generation_service.sync_shot_duration, db, shot_id, dry_run=not apply
+    )
+    return payload
+
+
+@router.post(
+    "/episodes/{episode_id}/voice-duration/sync", response_model=EpisodeDurationSyncOut
+)
+def sync_episode_voice_durations(
+    episode_id: str,
+    apply: bool = Query(
+        default=False,
+        description="true 才真正写回全部镜头时长；默认 false 只预览",
+    ),
+    db: Session = Depends(get_db),
+):
+    """整集配音时长同步：逐镜给出「已同步 / 跳过原因」，不会静默跳过任何镜头。"""
+    return _timing_service_call(
+        voice_generation_service.sync_episode_durations,
+        db, episode_id, dry_run=not apply,
+    )
 
 
 @router.get("/voice-config")
