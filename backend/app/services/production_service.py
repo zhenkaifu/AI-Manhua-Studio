@@ -6,7 +6,7 @@ from pathlib import Path
 from fastapi import HTTPException
 from sqlalchemy.orm import Session
 
-from app.core.paths import PROJECT_ROOT
+from app.core.paths import output_dir
 from app.database.models import (
     Asset, Character, Episode, GenerationJob, ProductionState, Prop, Scene, Shot, ShotEntityLink,
     ShotImage, ShotVideo,
@@ -918,7 +918,7 @@ def build_production_package(db: Session, episode_id: str) -> dict:
         "asset_manifest": [{"asset_id": a.id, "type": a.asset_type, "path": a.file_path} for a in db.query(Asset).filter(Asset.project_id == episode.project_id).all()],
         "validation": validation,
     }
-    directory = PROJECT_ROOT / "output" / "production_packages"
+    directory = output_dir() / "production_packages"
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / f"{episode_id}.json"
     path.write_text(json.dumps(package, ensure_ascii=False, indent=2, default=str), encoding="utf-8")

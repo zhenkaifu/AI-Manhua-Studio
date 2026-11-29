@@ -32,6 +32,7 @@ from app.workers import generation_worker
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     from app.database.migrations import (
+        migrate_character_default_voice,
         migrate_episode_export,
         migrate_generation_progress,
         migrate_production_system,
@@ -61,6 +62,9 @@ async def lifespan(app: FastAPI):
     export_result = migrate_episode_export()
     if export_result["table_created"]:
         print(f"[migrations] 整集导出表迁移完成: {export_result}")
+    voice_default_result = migrate_character_default_voice()
+    if voice_default_result["columns_added"]:
+        print(f"[migrations] 角色默认音色迁移完成: {voice_default_result}")
     generation_worker.start()
     try:
         yield

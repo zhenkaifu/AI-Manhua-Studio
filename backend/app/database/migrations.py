@@ -453,6 +453,51 @@ def migrate_voice_generation() -> dict:
     return {"table_created": created}
 
 
+# ---------- T2：角色默认音色（Edge-TTS） ----------
+
+def migrate_character_default_voice() -> dict:
+    """为 ``characters`` 加 ``default_voice`` 列，幂等且不破坏已有数据。
+
+    安全策略：
+        * 只做 ``ALTER TABLE ... ADD COLUMN``：SQLite 的加列是元数据操作，
+          既有行不会被重写，``voice_style``/``appearance`` 等作者已填内容
+          原样保留，也不需要重建表（不会丢索引与外键）；
+        * 新列为 ``NULL`` 时语义是「跟随 backend/.env 的全局默认音色」，
+          因此**不回填、不猜测**任何音色，避免把角色声音悄悄改掉；
+        * 表不存在（全新库）时按 ORM 定义建表，列集合与生产完全一致，
+          绝不手写残缺的建表语句；
+        * 失败整体回滚，重复执行只返回空 ``columns_added``。
+    """
+    from app.database.connection import Base
+    from app.database.models import Character
+
+    created = False
+    with engine.begin() as conn:
+        tables = {
+            row[0]
+            for row in conn.execute(
+                text("SELECT name FROM sqlite_master WHERE type = 'table'")
+            )
+        }
+        if "characters" not in tables:
+            created = True
+        else:
+            existing = {
+                r[1] for r in conn.execute(text("PRAGMA table_info(characters)"))
+            }
+            if "default_voice" in existing:
+                return {"columns_added": [], "table_created": False}
+    if created:
+        # 全新库：交给 ORM 建完整表（列/索引/外键与模型一致）
+        Base.metadata.create_all(engine, tables=[Character.__table__])
+        return {"columns_added": ["characters.default_voice"], "table_created": True}
+    with engine.begin() as conn:
+        conn.execute(text(
+            "ALTER TABLE characters ADD COLUMN default_voice VARCHAR(100)"
+        ))
+    return {"columns_added": ["characters.default_voice"], "table_created": False}
+
+
 # ---------- P2：整集合成与导出（FFmpeg） ----------
 
 def migrate_episode_export() -> dict:

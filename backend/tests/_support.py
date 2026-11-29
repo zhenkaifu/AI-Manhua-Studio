@@ -60,6 +60,7 @@ MIGRATION_CHAIN = (
     "migrate_story_first_workflow",
     "migrate_voice_generation",
     "migrate_episode_export",
+    "migrate_character_default_voice",
 )
 
 
@@ -141,17 +142,23 @@ def isolated_database(path: Path | str | None = None) -> Iterator[IsolatedDataba
     # 若仍指向真实 data/，测试会在作者的真实资产目录里留下孤儿文件。
     media_root = db_path.parent / "data"
 
+    # 剧本 JSON 落盘目录同样必须重定向：``episode_service`` 走 ``output_dir()``，
+    # 若仍指向真实 ``<项目根>/output``，跑测试就会在作者 output/ 里留下垃圾 JSON。
+    output_root = db_path.parent / "output"
+
     patches = (
         mock.patch.object(_conn_mod, "engine", engine),
         mock.patch.object(_conn_mod, "SessionLocal", session_factory),
         mock.patch.object(init_db, "engine", engine),
         mock.patch.object(migrations, "engine", engine),
         mock.patch.object(_paths_mod, "_data_root", media_root),
+        mock.patch.object(_paths_mod, "_output_root", output_root),
     )
     with ExitStack() as stack:
         for patcher in patches:
             stack.enter_context(patcher)
         _paths_mod.ensure_dirs(media_root)
+        output_root.mkdir(parents=True, exist_ok=True)
         isolated = IsolatedDatabase(
             path=db_path, engine=engine, SessionLocal=session_factory,
             media_root=media_root,
@@ -232,6 +239,8 @@ def api_client(
         stack.enter_context(mock.patch.object(generation_worker, "start", start_spy))
         stack.enter_context(mock.patch.object(generation_worker, "stop", _stop))
         stack.enter_context(mock.patch.object(main, "OUTPUT_DIR", out_dir))
+        # main 的 ``/generate`` 用模块常量，services 用 ``output_dir()``，两者都要指向 tmp。
+        stack.enter_context(mock.patch.object(_paths_mod, "_output_root", out_dir))
         if stub_llm:
             stack.enter_context(mock.patch.object(main, "generate_episode", fake_llm))
             stack.enter_context(mock.patch("app.api.episodes.ai_generate_episode", fake_llm))

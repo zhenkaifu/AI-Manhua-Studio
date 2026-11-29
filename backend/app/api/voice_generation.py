@@ -37,7 +37,13 @@ class VoiceGenerateRequest(BaseModel):
     """
 
     text: str | None = Field(default=None, description="要配音的台词，留空使用分镜台词")
-    voice: str | None = Field(default=None, description="Edge-TTS 声音 ShortName")
+    voice: str | None = Field(
+        default=None,
+        description=(
+            "Edge-TTS 声音 ShortName；留空时按「台词说话人角色档案的默认音色 → "
+            "backend/.env 全局默认音色」逐级回退，回退结果会被冻结进任务快照"
+        ),
+    )
     rate: str | None = Field(default=None, description="语速，形如 +10% / -5%")
     pitch: str | None = Field(default=None, description="音调，形如 +20Hz / -10Hz")
     volume: str | None = Field(default=None, description="音量，形如 +10%")
@@ -141,8 +147,24 @@ def generate_episode_voices(
 
 @router.get("/shots/{shot_id}/voices")
 def list_shot_voices(shot_id: str, db: Session = Depends(get_db)):
-    """某个分镜的全部配音版本、当前选中、进行中任务与原始台词。"""
+    """分镜配音详情：版本、当前选中、进行中任务、原始台词与推荐音色。
+
+    ``recommended_voice`` / ``recommended_voice_source`` 是该镜头「不显式
+    指定 voice 时会用哪个声音」的解析结果（角色默认音色优先），前端声音下拉
+    直接默认选中它，并与随后真正生成的配音保持一致。
+    """
     return voice_generation_service.list_shot_voices(db, shot_id)
+
+
+@router.get("/shots/{shot_id}/voice-resolution")
+def shot_voice_resolution(shot_id: str, db: Session = Depends(get_db)):
+    """只读解析：该镜头默认会用哪个音色、为什么。
+
+    供前端在角色档案改过音色后即时刷新提示，不创建任务、不改任何记录。
+    """
+    shot = get_shot(db, shot_id)
+    resolution = voice_generation_service.resolve_shot_voice(db, shot)
+    return {"shot_id": shot.id, "shot_index": shot.shot_index, **resolution}
 
 
 @router.get("/episodes/{episode_id}/voices")

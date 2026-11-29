@@ -48,6 +48,10 @@ class Character(Base):
     clothing: Mapped[str | None] = mapped_column(String(255), nullable=True)
     personality: Mapped[str | None] = mapped_column(Text, nullable=True)
     voice_style: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    #: 该角色的默认 Edge-TTS 音色（ShortName，例如 ``zh-CN-YunxiNeural``）。
+    #: 分镜配音未显式指定 voice 时回退到这里，再由 ``GenerationJob`` 冻结快照；
+    #: 为空表示「跟随 backend/.env 的全局默认音色」，绝不隐式编造。
+    default_voice: Mapped[str | None] = mapped_column(String(100), nullable=True)
     visual_prompt: Mapped[str | None] = mapped_column(Text, nullable=True)
     negative_prompt: Mapped[str | None] = mapped_column(Text, nullable=True)
     reference_asset_id: Mapped[str | None] = mapped_column(

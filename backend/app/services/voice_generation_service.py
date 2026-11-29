@@ -28,10 +28,12 @@ from app.core.config import settings
 from app.core.paths import data_dir, projects_dir
 from app.database.models import (
     Asset,
+    Character,
     Episode,
     GenerationJob,
     ProductionState,
     Shot,
+    ShotEntityLink,
     ShotImage,
     ShotVideo,
     ShotVoice,
@@ -383,6 +385,243 @@ def _last_job(db: Session, shot_id: str) -> GenerationJob | None:
     )
 
 
+# --------------------------------------------------- 角色默认音色回退解析
+
+#: 音色来源标记：界面据此告诉作者「这个声音是谁定的」，绝不静默顶替。
+VOICE_SOURCE_EXPLICIT = "explicit"      # 用户在本次请求里显式指定
+VOICE_SOURCE_CHARACTER = "character"    # 回退到角色档案的默认音色
+VOICE_SOURCE_GLOBAL = "global"          # 回退到 backend/.env 的全局默认
+
+
+def _project_id_of(db: Session, shot: Shot) -> str | None:
+    episode = db.get(Episode, shot.episode_id)
+    return episode.project_id if episode else None
+
+
+def _alias_names(character: Character) -> set[str]:
+    """解析角色别名；损坏的 JSON 视为「无别名」而不是抛错。
+
+    别名直接决定「说话人 → 角色」的匹配结果，因此这里宁可不匹配，
+    也绝不因为一条脏数据让整个配音工作台 500。
+    """
+    try:
+        aliases = json.loads(character.aliases or "[]")
+    except json.JSONDecodeError:
+        return set()
+    if not isinstance(aliases, list):
+        return set()
+    return {str(alias).strip() for alias in aliases if str(alias).strip()}
+
+
+class SpeakerIndex:
+    """「说话人 → 角色」判定的预取索引，供逐镜/整集两条路径共用。
+
+    为什么要预取：整集配音总览会对每个分镜解析推荐音色。若每次解析都重新
+    读「本集所属项目 + 全部角色 + 全部关联」，30 个镜头就会发出上百条 SQL
+    （实测 152 条），分集越多越慢，而解析结果只依赖本集数据。
+
+    因此把这三份数据一次性读进来，逐镜解析退化为内存查表。索引作用域严格
+    限定在「本集 + 本集所属项目」，与逐镜直接查库的结果完全一致。
+    """
+
+    __slots__ = ("project_id", "characters", "links_by_shot")
+
+    def __init__(
+        self,
+        project_id: str | None,
+        characters: list[Character],
+        links_by_shot: dict[str, list[Character]],
+    ) -> None:
+        self.project_id = project_id
+        self.characters = list(characters)
+        self.links_by_shot = links_by_shot
+
+    def match_by_name(self, name: str | None) -> Character | None:
+        """按正式名/别名精确匹配角色；名字为空或项目不存在时返回 ``None``。
+
+        正式名优先于别名：两个角色互为别名时，先命中正式名更符合作者预期。
+        """
+        candidate = (name or "").strip()
+        if not candidate or not self.project_id:
+            return None
+        for row in self.characters:
+            if (row.name or "").strip() == candidate:
+                return row
+        for row in self.characters:
+            if candidate in _alias_names(row):
+                return row
+        return None
+
+    def linked(self, shot_id: str) -> list[Character]:
+        """该分镜已确认关联（``linked``）的角色，用于「没有说话人前缀」时判定。"""
+        return list(self.links_by_shot.get(shot_id) or [])
+
+    def speaker(self, shot: Shot) -> tuple[Character | None, str | None]:
+        """判定该分镜台词的说话人角色，返回 ``(角色, 未能唯一确定的原因)``。
+
+        判定顺序（宁可判定失败也不猜错，猜错会让角色说出别人的声音）：
+            1. 台词前缀 ``角色名：台词`` 与角色正式名/别名精确匹配；
+            2. 台词没有前缀时，分镜只关联了**一个**角色 → 就是 TA；
+            3. 其余情况（多个角色、无关联角色）→ 返回 ``None`` + 中文原因。
+
+        注意：原因里**只描述诊断结论**，不描述「最终用了哪个音色」——
+        最终音色由调用方（:func:`resolve_shot_voice`）决定，把两者混在一句
+        里会在「用户显式指定音色」时说出与事实相反的话。
+        """
+        speaker, _line = split_speaker(shot.dialogue)
+        if speaker:
+            matched = self.match_by_name(speaker)
+            if matched is not None:
+                return matched, None
+            return None, f"台词说话人「{speaker}」没有对应的角色档案"
+        linked = self.linked(shot.id)
+        if len(linked) == 1:
+            return linked[0], None
+        if len(linked) > 1:
+            names = "、".join(character.name for character in linked)
+            return None, (
+                f"该镜头关联了多个角色（{names}）且台词没有写明说话人，"
+                "无法确定角色默认音色"
+            )
+        return None, None
+
+
+def _load_linked_characters(
+    db: Session, shot_ids: list[str], by_id: dict[str, Character]
+) -> dict[str, list[Character]]:
+    """一次性读出这些分镜的「已关联角色」，返回 ``shot_id -> 角色列表``。"""
+    if not shot_ids:
+        return {}
+    links = (
+        db.query(ShotEntityLink)
+        .filter(
+            ShotEntityLink.shot_id.in_(shot_ids),
+            ShotEntityLink.entity_type == "character",
+            ShotEntityLink.status == "linked",
+        )
+        .all()
+    )
+    result: dict[str, list[Character]] = {}
+    for link in links:
+        character = by_id.get(link.entity_id) if link.entity_id else None
+        if character is None:
+            continue
+        bucket = result.setdefault(link.shot_id, [])
+        if character not in bucket:
+            bucket.append(character)
+    return result
+
+
+def _speaker_index_for_episode(db: Session, episode: Episode) -> SpeakerIndex:
+    """整集索引：3 条查询覆盖全部分镜的说话人判定（不再逐镜重复查库）。"""
+    characters = (
+        db.query(Character).filter(Character.project_id == episode.project_id).all()
+    )
+    shot_ids = [
+        shot_id
+        for (shot_id,) in db.query(Shot.id).filter(Shot.episode_id == episode.id).all()
+    ]
+    by_id = {character.id: character for character in characters}
+    links_by_shot = _load_linked_characters(db, shot_ids, by_id)
+    return SpeakerIndex(episode.project_id, characters, links_by_shot)
+
+
+def _speaker_index_for_shot(db: Session, shot: Shot) -> SpeakerIndex:
+    """单镜索引：只读该镜头所属项目的角色与该镜头自身的关联（查询数与旧实现一致）。"""
+    project_id = _project_id_of(db, shot)
+    characters = (
+        db.query(Character).filter(Character.project_id == project_id).all()
+        if project_id
+        else []
+    )
+    by_id = {character.id: character for character in characters}
+    links_by_shot = _load_linked_characters(db, [shot.id], by_id)
+    return SpeakerIndex(project_id, characters, links_by_shot)
+
+
+def speaker_character(db: Session, shot: Shot) -> tuple[Character | None, str | None]:
+    """判定该分镜台词的说话人角色，返回 ``(角色, 未能唯一确定的原因)``。
+
+    只读；判定规则见 :meth:`SpeakerIndex.speaker`。
+    """
+    return _speaker_index_for_shot(db, shot).speaker(shot)
+
+
+def resolve_shot_voice(
+    db: Session,
+    shot: Shot,
+    voice: str | None = None,
+    *,
+    index: SpeakerIndex | None = None,
+) -> dict:
+    """解析本次配音实际要用的音色：显式指定 → 角色默认 → 全局默认。
+
+    ``index`` 由整集调用方预取后传入，避免逐镜重复查库；不传则按单镜自建。
+
+    返回结构自解释，供接口直接展示与测试断言::
+
+        {
+          "voice": "zh-CN-YunjianNeural",   # 最终写进任务快照的音色
+          "source": "character",            # explicit / character / global
+          "character_id": "...", "character_name": "林昭",
+          "character_default_voice": "zh-CN-YunjianNeural",
+          "global_default_voice": "zh-CN-YunxiNeural",
+          "notice": None,                   # 最终说明（与实际生效音色一致）
+          "notice_reason": None,            # 判定诊断（为什么没拿到角色音色）
+        }
+
+    说明文案必须与实际生效的音色一致：当用户**显式指定**音色时，
+    ``notice`` 绝不出现「已使用全局默认音色」这类与事实相反的降级说明，
+    否则作者会被误导成「我选的声音没生效」。
+
+    注意：本函数**只读数据库**，不改任何记录。真正的快照冻结在
+    :func:`create_job` 里完成，因此排队期间作者改角色档案不会让任务漂移。
+    """
+    explicit = (voice or "").strip()
+    active_index = index if index is not None else _speaker_index_for_shot(db, shot)
+    character, reason = active_index.speaker(shot)
+    character_default = (
+        ((character.default_voice or "").strip() or None)
+        if character is not None
+        else None
+    )
+    result = {
+        "voice": None,
+        "source": VOICE_SOURCE_GLOBAL,
+        "character_id": character.id if character is not None else None,
+        "character_name": character.name if character is not None else None,
+        "character_default_voice": character_default,
+        "global_default_voice": default_voice(),
+        "notice": None,
+        "notice_reason": reason,
+    }
+    if explicit:
+        result["voice"] = explicit
+        result["source"] = VOICE_SOURCE_EXPLICIT
+        # 只在「确实没能匹配到角色」时补充诊断，且如实说明本次用的是用户选的声音
+        result["notice"] = (
+            f"{reason}；本次仍按你的选择使用 {explicit}" if reason else None
+        )
+        return result
+    if character_default:
+        result["voice"] = character_default
+        result["source"] = VOICE_SOURCE_CHARACTER
+        result["notice"] = (
+            f"已使用角色「{character.name}」的默认音色 {character_default}"
+        )
+        return result
+    result["voice"] = default_voice()
+    result["source"] = VOICE_SOURCE_GLOBAL
+    if character is not None:
+        result["notice"] = (
+            f"角色「{character.name}」还没有设置默认音色，已使用全局默认音色 "
+            f"{result['voice']}；可在角色档案里为 TA 指定专属音色"
+        )
+    elif reason:
+        result["notice"] = f"{reason}，已使用全局默认音色 {result['voice']}"
+    return result
+
+
 # --------------------------------------------------------------- 声音与试听
 
 async def list_voices(
@@ -447,7 +686,13 @@ async def preview(
     """
     content = preview_text(text, shot_id, db)
     active = provider or get_voice_provider()
-    chosen = (voice or "").strip() or default_voice()
+    if (voice or "").strip():
+        chosen = voice.strip()
+    elif shot_id:
+        # 试听必须与随后「正式配音」使用同一个回退链，否则作者听完再生成会换声音
+        chosen = resolve_shot_voice(db, get_shot(db, shot_id))["voice"]
+    else:
+        chosen = default_voice()
     try:
         checked = normalize_voice_options(
             rate, pitch, volume,
@@ -496,7 +741,10 @@ def create_job(
             detail="该分镜没有台词，请先填写台词或指定要配音的文本",
         )
 
-    chosen_voice = (voice or "").strip() or default_voice()
+    # 音色回退：显式指定 → 角色默认音色 → backend/.env 全局默认。
+    # 解析结果随后被冻结进 task 快照，排队期间改角色档案不会让任务漂移。
+    resolution = resolve_shot_voice(db, shot, voice)
+    chosen_voice = resolution["voice"]
     try:
         checked_rate, checked_pitch, checked_volume = normalize_voice_options(
             rate, pitch, volume,
@@ -541,7 +789,15 @@ def create_job(
     from app.workers import generation_worker
 
     generation_worker.enqueue(job.id)
-    return {**_job_out(job, db), "voice": chosen_voice}
+    return {
+        **_job_out(job, db),
+        # 与快照里冻结的音色保持一致；前端据此展示「谁定的这个声音」
+        "voice": chosen_voice,
+        "voice_source": resolution["source"],
+        "voice_character_id": resolution["character_id"],
+        "voice_character_name": resolution["character_name"],
+        "voice_notice": resolution["notice"],
+    }
 
 
 def create_jobs_for_episode(db: Session, episode_id: str, **params) -> dict:
@@ -580,6 +836,9 @@ def list_shot_voices(db: Session, shot_id: str) -> dict:
     last = _last_job(db, shot_id)
     selected, fell_back = _selected_voice(db, shot_id)
     timing, _ = _timing_row(db, shot)
+    # 该镜头「不显式指定 voice 时会用哪个声音」——前端下拉默认选中它，
+    # 避免作者每次配音都要重新挑一次角色音色。
+    recommendation = resolve_shot_voice(db, shot)
     return {
         "shot_id": shot_id,
         # 供前端直接发起「整集配音」，无需再猜剧集归属
@@ -589,6 +848,12 @@ def list_shot_voices(db: Session, shot_id: str) -> dict:
         "speaker": speaker,
         "default_text": line,
         "default_voice": default_voice(),
+        # 实际生效的推荐音色（角色默认 > 全局默认）与其来源
+        "recommended_voice": recommendation["voice"],
+        "recommended_voice_source": recommendation["source"],
+        "character_id": recommendation["character_id"],
+        "character_name": recommendation["character_name"],
+        "voice_notice": recommendation["notice"],
         "voices": [_voice_out(db, v) for v in voices],
         "selected_voice_id": selected.id if (selected and selected.is_selected) else None,
         "active_job": _job_out(active, db) if active else None,
@@ -615,6 +880,9 @@ def episode_voices(db: Session, episode_id: str) -> dict:
         db.query(Shot).filter(Shot.episode_id == episode_id)
         .order_by(Shot.shot_index).all()
     )
+    # 说话人 → 角色的判定索引一次性预取：否则逐镜解析推荐音色会重复查
+    # 「项目 + 全量角色 + 全量关联」，30 个镜头就是上百条 SQL。
+    speaker_index = _speaker_index_for_episode(db, episode)
     items = []
     total_duration = 0.0
     voiced_count = 0
@@ -633,6 +901,7 @@ def episode_voices(db: Session, episode_id: str) -> dict:
         selected = next((v for v in voices if v.is_selected), None)
         if selected and selected.duration:
             total_duration += selected.duration
+        recommendation = resolve_shot_voice(db, shot, index=speaker_index)
         active = _active_job(db, shot.id)
         timing, _ = _timing_row(db, shot)
         if timing["voice_duration"]:
@@ -655,6 +924,12 @@ def episode_voices(db: Session, episode_id: str) -> dict:
                 "speaker": speaker,
                 "default_text": line,
                 "has_dialogue": bool(line),
+                # 该镜头的推荐音色（角色默认优先），前端逐镜展示与一键配音共用
+                "recommended_voice": recommendation["voice"],
+                "recommended_voice_source": recommendation["source"],
+                "character_id": recommendation["character_id"],
+                "character_name": recommendation["character_name"],
+                "voice_notice": recommendation["notice"],
                 "voices": [_voice_out(db, v) for v in voices],
                 "selected_voice_id": selected.id if selected else None,
                 "active_job": _job_out(active, db) if active else None,
@@ -1056,7 +1331,11 @@ __all__ = [
     "CANCEL_MARKER",
     "DEFAULT_AUDIO_FORMAT",
     "DURATION_SYNC_TOLERANCE",
+    "SpeakerIndex",
     "TARGET_TYPE",
+    "VOICE_SOURCE_CHARACTER",
+    "VOICE_SOURCE_EXPLICIT",
+    "VOICE_SOURCE_GLOBAL",
     "VOICE_TAIL_PADDING",
     "apply_timing",
     "audio_container",
@@ -1072,9 +1351,11 @@ __all__ = [
     "list_voices",
     "preview",
     "preview_text",
+    "resolve_shot_voice",
     "retry_job",
     "run_job",
     "select_voice",
+    "speaker_character",
     "shot_timing",
     "shot_timing_overview",
     "split_speaker",

@@ -10,7 +10,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
-from app.core.paths import PROJECT_ROOT
+from app.core.paths import output_dir
 from app.database.connection import get_db
 from app.database.models import Episode, Shot
 from app.services import episode_service, production_service, project_service, workflow_service
@@ -312,5 +312,5 @@ def production_package(episode_id: str, db: Session = Depends(get_db)):
 @router.get("/episodes/{episode_id}/production-package/download")
 def download_production_package(episode_id: str, db: Session = Depends(get_db)):
     production_service.build_production_package(db, episode_id)
-    path = PROJECT_ROOT / "output" / "production_packages" / f"{episode_id}.json"
+    path = output_dir() / "production_packages" / f"{episode_id}.json"
     return FileResponse(path, media_type="application/json", filename=f"production_{episode_id}.json")

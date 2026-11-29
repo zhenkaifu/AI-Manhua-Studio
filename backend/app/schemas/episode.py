@@ -48,6 +48,10 @@ class EpisodeOut(BaseModel):
     summary: str | None
     shot_count: int
     total_duration: int
+    # 新建/导入剧集时直接回传落库后的分镜（含真实 shot id），
+    # 调用方无需再补一次 GET /episodes/{id} 才能拿到镜头 ID。
+    # 列表接口不查分镜，故默认空列表，保持向后兼容。
+    shots: list[ShotOut] = []
     created_at: datetime
 
 

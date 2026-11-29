@@ -38,6 +38,14 @@ _data_root: Path = DATA_DIR
 #: 当前生效的交付根目录。默认等于生产目录，测试会替换成临时目录。
 _deliverables_root: Path = DELIVERABLES_DIR
 
+#: 剧本 JSON 落盘目录（``/generate``、``/episodes/import`` 的副产物）。
+#: 与 ``data/`` / ``deliverables/`` 一样必须是「函数 + 可替换根目录」：
+#: ``episode_service`` 曾经把它写成模块加载期常量，导致测试里的
+#: ``OUTPUT_DIR`` 替换失效，每跑一次测试就往作者的 ``output/`` 里丢 JSON。
+OUTPUT_DIR = PROJECT_ROOT / "output"
+
+_output_root: Path = OUTPUT_DIR
+
 
 def ensure_dirs(root: Path) -> None:
     """确保数据根目录及其子目录存在（幂等）。"""
@@ -95,6 +103,36 @@ def set_deliverables_dir(path: Path | str) -> Path:
     return root
 
 
+def output_dir() -> Path:
+    """当前生效的剧本 JSON 输出目录（生产为 ``<项目根>/output``）。
+
+    同 :func:`data_dir`：必须是函数而不是被 import 的常量，否则测试无法重定向，
+    导入剧集会在真实 ``output/`` 里留下垃圾文件。
+    """
+    return _output_root
+
+
+def set_output_dir(path: Path | str) -> Path:
+    """切换剧本 JSON 输出目录并确保存在，返回切换后的绝对路径。"""
+    global _output_root
+    root = Path(path).expanduser().resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    _output_root = root
+    return root
+
+
+@contextmanager
+def use_output_dir(path: Path | str) -> Iterator[Path]:
+    """在 ``with`` 作用域内把剧本 JSON 输出目录指向 ``path``，退出后还原。"""
+    global _output_root
+    previous = _output_root
+    root = set_output_dir(path)
+    try:
+        yield root
+    finally:
+        _output_root = previous
+
+
 @contextmanager
 def use_data_dir(path: Path | str) -> Iterator[Path]:
     """在 ``with`` 作用域内把媒体根目录指向 ``path``，退出后原样还原。
@@ -133,10 +171,13 @@ __all__ = [
     "data_dir",
     "deliverables_dir",
     "ensure_dirs",
+    "output_dir",
     "projects_dir",
     "set_data_dir",
     "set_deliverables_dir",
+    "set_output_dir",
     "temp_dir",
     "use_data_dir",
     "use_deliverables_dir",
+    "use_output_dir",
 ]
