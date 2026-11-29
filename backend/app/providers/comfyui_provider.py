@@ -3,17 +3,17 @@ import contextlib
 import json
 import shutil
 import subprocess
+import tempfile
 import uuid
 from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 import websockets
 
+from app.core.config import DEFAULT_COMFYUI_BASE_URL, settings
 from app.core.paths import PROJECT_ROOT
 from app.providers.base import ImageProvider
-
-COMFYUI_DIR = PROJECT_ROOT / "ComfyUI"
-BASE_URL = "http://127.0.0.1:8188"
 
 UNET_MODEL = "z_image_turbo_bf16.safetensors"
 CLIP_MODEL = "qwen_3_4b_fp8_mixed.safetensors"
@@ -22,11 +22,27 @@ VAE_MODEL = "z_image_ae.safetensors"
 UPSCALE_MODEL = "RealESRGAN_x4plus_anime_6B.pth"
 DEFAULT_MODEL_ID = "fast:sd15:AOM3A1_orangemixs.safetensors"
 
-MAX_WAIT_SECONDS = 30 * 60
+#: 「快速分镜 SD1.5 + LCM LoRA + IPAdapter」在本机磁盘上依赖的模型与节点文件。
+_FAST_PROFILE_FILES = (
+    "models/loras/lcm-lora-sdv1-5.safetensors",
+    "models/ipadapter/ip-adapter-plus_sd15.safetensors",
+    "models/clip_vision/CLIP-ViT-H-14-laion2B-s32B-b79K.safetensors",
+    "custom_nodes/ComfyUI_IPAdapter_plus/__init__.py",
+)
+_FAST_PROFILE_LORA = "lcm-lora-sdv1-5.safetensors"
+_FAST_PROFILE_NODES = ("IPAdapterUnifiedLoader", "IPAdapterAdvanced")
+
+#: 指向这些主机时视为「本机 ComfyUI」，才允许后端自动拉起子进程。
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost", "0.0.0.0", ""})
 
 
 class ComfyUIProvider(ImageProvider):
-    """本地 ComfyUI + Z-Image-Turbo int8。服务没启动时自动拉起。"""
+    """ComfyUI 图片/视频 Provider，地址与凭据全部来自 ``app.core.config``。
+
+    未配置任何环境变量时默认连本机 ``http://127.0.0.1:8188``（行为与改造前一致）；
+    在 ``backend/.env`` 设置 ``COMFYUI_BASE_URL`` 即可无缝切到云端 GPU 上的 ComfyUI。
+    本类只封装外部协议：不读写数据库，也不感知业务流程。
+    """
 
     name = "comfyui"
 
@@ -35,6 +51,115 @@ class ComfyUIProvider(ImageProvider):
         self._process_lock = asyncio.Lock()
         self._activity_lock = asyncio.Lock()
         self._active_requests = 0
+
+    # ------------------------------------------------------------ 连接配置
+    # 做成属性而非模块级常量：运行期可切换目标，测试也能直接替换，不会在
+    # import 瞬间把环境变量「冻死」。
+    @property
+    def base_url(self) -> str:
+        """ComfyUI HTTP 根地址（去掉结尾斜杠，避免拼出 ``//prompt``）。"""
+        return (settings.comfyui_base_url or DEFAULT_COMFYUI_BASE_URL).strip().rstrip("/")
+
+    @property
+    def ws_url(self) -> str:
+        """WebSocket 地址：优先显式配置，否则由 base_url 推导（https→wss）。
+
+        会保留 base_url 的路径前缀，反代部署（如 ``https://host/comfy/``）下也能连对。
+        """
+        explicit = (settings.comfyui_ws_url or "").strip()
+        if explicit:
+            return explicit
+        parts = urlsplit(self.base_url)
+        scheme = "wss" if parts.scheme == "https" else "ws"
+        path = (parts.path.rstrip("/") or "") + "/ws"
+        return urlunsplit((scheme, parts.netloc, path, "", ""))
+
+    @property
+    def api_key(self) -> str:
+        """可选 Bearer Token（仅内部使用：不写日志、不回传前端）。"""
+        secret = settings.comfyui_api_key
+        raw = secret.get_secret_value() if hasattr(secret, "get_secret_value") else str(secret or "")
+        return (raw or "").strip()
+
+    @property
+    def auth_headers(self) -> dict[str, str]:
+        key = self.api_key
+        return {"Authorization": f"Bearer {key}"} if key else {}
+
+    @property
+    def request_timeout(self) -> float:
+        return max(1.0, float(settings.comfyui_request_timeout or 30.0))
+
+    @property
+    def job_timeout_seconds(self) -> int:
+        """单个任务最长等待秒数；下限 60 秒，防止误配成 0 导致「提交即超时」。"""
+        return max(60, int(settings.comfyui_job_timeout_seconds or 30 * 60))
+
+    @property
+    def comfyui_dir(self) -> Path:
+        """本地 ComfyUI 安装目录（仅本机模式用于拉起进程、暂存图片）。"""
+        configured = settings.comfyui_dir
+        return Path(configured) if configured else PROJECT_ROOT / "ComfyUI"
+
+    @property
+    def is_local(self) -> bool:
+        """目标是否为本机 ComfyUI：决定能否自动拉起进程、是否需要上传图片。
+
+        必须同时满足「http(s) 协议」与「回环主机」。畸形地址（如漏写协议的
+        ``pod:8188``）不会被误判成本机，从而绝不会悄悄拉起本地模型。
+        """
+        parts = urlsplit(self.base_url)
+        if parts.scheme not in ("http", "https"):
+            return False
+        return (parts.hostname or "").lower() in _LOOPBACK_HOSTS
+
+    def _client(self) -> httpx.AsyncClient:
+        """统一构造 httpx 客户端：带上配置的超时与可选 Bearer 鉴权头。"""
+        return httpx.AsyncClient(timeout=self.request_timeout, headers=self.auth_headers)
+
+    def ws_endpoint(self, client_id: str) -> str:
+        """拼出带 clientId 的 WebSocket 地址，兼容显式配置里已带 query 的情况。"""
+        parts = urlsplit(self.ws_url)
+        query = f"{parts.query}&clientId={client_id}" if parts.query else f"clientId={client_id}"
+        return urlunsplit((parts.scheme, parts.netloc, parts.path or "/ws", query, ""))
+
+    def _ws_kwargs(self) -> dict:
+        """WebSocket 连接参数；仅在配置了 Token 时才附加鉴权头。"""
+        return {"additional_headers": self.auth_headers} if self.auth_headers else {}
+
+    # ------------------------------------------------------------ 输入文件交接
+    def _input_dir(self) -> Path:
+        """暂存待交给 ComfyUI 的图片：本机用 ``input/``，远程用固定的临时目录。"""
+        if self.is_local:
+            directory = self.comfyui_dir / "input"
+        else:
+            # 固定子目录：便于排查，也避免每次生成都堆出一个新临时目录。
+            directory = Path(tempfile.gettempdir()) / "manhua-comfy-input"
+        directory.mkdir(parents=True, exist_ok=True)
+        return directory
+
+    async def _publish_input(self, client: httpx.AsyncClient, local_path: Path, name: str) -> str:
+        """把图片交给 ComfyUI 的 ``LoadImage`` 节点，返回其可用的文件名。
+
+        本机：文件已落在 ``ComfyUI/input/``，直接用文件名（沿用原有行为）。
+        云端：ComfyUI 看不到本机磁盘，改为调用标准 ``/upload/image`` 接口上传。
+        """
+        if self.is_local:
+            return name
+        with local_path.open("rb") as fp:
+            response = await client.post(
+                self.base_url + "/upload/image",
+                files={"image": (name, fp, "application/octet-stream")},
+                data={"overwrite": "true", "type": "input"},
+            )
+        if response.is_error:
+            raise RuntimeError(
+                f"上传图片到远程 ComfyUI 失败（HTTP {response.status_code}）：{response.text[:300]}"
+            )
+        payload = response.json()
+        server_name = payload.get("name") or name
+        subfolder = payload.get("subfolder") or ""
+        return f"{subfolder}/{server_name}" if subfolder else server_name
 
     @contextlib.asynccontextmanager
     async def _keep_alive(self):
@@ -48,24 +173,47 @@ class ComfyUIProvider(ImageProvider):
 
     async def _reachable(self, client: httpx.AsyncClient) -> bool:
         try:
-            r = await client.get(BASE_URL + "/", timeout=3.0)
+            r = await client.get(self.base_url + "/", timeout=min(3.0, self.request_timeout))
             return r.status_code == 200
-        except httpx.HTTPError:
+        except (httpx.HTTPError, httpx.InvalidURL):
+            # 网络不可达 / DNS 失败 / 地址畸形都视为「不可用」，交给上层给出中文提示
             return False
 
     async def ensure_running(self, client: httpx.AsyncClient):
+        """确保 ComfyUI 可用；只有本机地址才尝试拉起本地进程。
+
+        远程地址绝不启动本地子进程：连不上就直接抛出可操作的中文错误，
+        避免「配了云端地址却偷偷跑起本地模型」这种隐性行为。
+        """
+        scheme = urlsplit(self.base_url).scheme
+        if scheme not in ("http", "https"):
+            raise RuntimeError(
+                f"COMFYUI_BASE_URL 必须以 http:// 或 https:// 开头，当前为：{self.base_url}。"
+                "例如 http://127.0.0.1:8188 或 https://your-pod.example.com:8188。"
+            )
         async with self._process_lock:
             if await self._reachable(client):
                 return
+            if not self.is_local:
+                raise RuntimeError(
+                    f"无法连接远程 ComfyUI：{self.base_url}。"
+                    "请检查 COMFYUI_BASE_URL、网络连通性与 COMFYUI_API_KEY 是否正确。"
+                )
+            if not settings.comfyui_auto_start:
+                raise RuntimeError(
+                    f"本机 ComfyUI 未运行（{self.base_url}），且 COMFYUI_AUTO_START=false。"
+                    "请手动启动 ComfyUI，或将 COMFYUI_AUTO_START 设为 true。"
+                )
             if self._process is not None and self._process.poll() is not None:
                 self._process = None
             if self._process is None:
+                comfyui_dir = self.comfyui_dir
                 log_dir = PROJECT_ROOT / "data" / "logs"
                 log_dir.mkdir(parents=True, exist_ok=True)
                 with (log_dir / "comfyui.log").open("a", encoding="utf-8") as log_stream:
                     self._process = subprocess.Popen(
-                        [str(COMFYUI_DIR / ".venv/bin/python"), "main.py"],
-                        cwd=COMFYUI_DIR,
+                        [str(comfyui_dir / ".venv/bin/python"), "main.py"],
+                        cwd=comfyui_dir,
                         stdout=log_stream,
                         stderr=subprocess.STDOUT,
                     )
@@ -112,6 +260,7 @@ class ComfyUIProvider(ImageProvider):
                 "UnetLoaderGGUF": "unet_name",
                 "CLIPLoader": "clip_name",
                 "CheckpointLoaderSimple": "ckpt_name",
+                "LoraLoader": "lora_name",
             }[loader]
             models = object_info[loader]["input"]["required"][model_input][0]
         except (KeyError, IndexError, TypeError) as exc:
@@ -153,12 +302,12 @@ class ComfyUIProvider(ImageProvider):
 
     async def available_models(self) -> dict:
         async with self._keep_alive():
-            async with httpx.AsyncClient(timeout=30.0) as client:
+            async with self._client() as client:
                 await self.ensure_running(client)
                 responses = await asyncio.gather(
-                    client.get(BASE_URL + "/object_info/UNETLoader"),
-                    client.get(BASE_URL + "/object_info/CheckpointLoaderSimple"),
-                    client.get(BASE_URL + "/object_info/UnetLoaderGGUF"),
+                    client.get(self.base_url + "/object_info/UNETLoader"),
+                    client.get(self.base_url + "/object_info/CheckpointLoaderSimple"),
+                    client.get(self.base_url + "/object_info/UnetLoaderGGUF"),
                 )
                 for response in responses:
                     response.raise_for_status()
@@ -202,14 +351,7 @@ class ComfyUIProvider(ImageProvider):
                 "default_steps": 4 if family == "sdxl_turbo" else 24,
             })
         fast_model_name = DEFAULT_MODEL_ID.rsplit(":", 1)[1]
-        fast_files = (
-            COMFYUI_DIR / "models/checkpoints" / fast_model_name,
-            COMFYUI_DIR / "models/loras/lcm-lora-sdv1-5.safetensors",
-            COMFYUI_DIR / "models/ipadapter/ip-adapter-plus_sd15.safetensors",
-            COMFYUI_DIR / "models/clip_vision/CLIP-ViT-H-14-laion2B-s32B-b79K.safetensors",
-            COMFYUI_DIR / "custom_nodes/ComfyUI_IPAdapter_plus/__init__.py",
-        )
-        if fast_model_name in checkpoints and all(path.is_file() for path in fast_files):
+        if fast_model_name in checkpoints and await self._fast_profile_ready(fast_model_name):
             models.insert(0, {
                 "id": DEFAULT_MODEL_ID,
                 "name": fast_model_name,
@@ -223,6 +365,29 @@ class ComfyUIProvider(ImageProvider):
             models[0]["id"] if models else None,
         )
         return {"models": models, "default_model": default_model}
+
+    async def _fast_profile_ready(self, fast_model_name: str) -> bool:
+        """判断「快速分镜 SD1.5 LCM＋IPAdapter」的依赖是否齐备。
+
+        本机看磁盘文件；云端看不到本机磁盘，改为询问 ComfyUI 自己有哪些资源。
+        任何查询失败都视为不可用，避免给用户推荐一个点了就报错的模型。
+        """
+        if self.is_local:
+            files = (f"models/checkpoints/{fast_model_name}", *_FAST_PROFILE_FILES)
+            return all((self.comfyui_dir / relative).is_file() for relative in files)
+        try:
+            async with self._client() as client:
+                lora_response = await client.get(self.base_url + "/object_info/LoraLoader")
+                lora_response.raise_for_status()
+                loras = self._models_from_object_info(lora_response.json(), "LoraLoader")
+                if _FAST_PROFILE_LORA not in loras:
+                    return False
+                nodes_response = await client.get(self.base_url + "/object_info")
+                nodes_response.raise_for_status()
+                available_nodes = nodes_response.json()
+        except (httpx.HTTPError, RuntimeError):
+            return False
+        return all(node in available_nodes for node in _FAST_PROFILE_NODES)
 
     def _build_workflow(
         self, prompt: str, negative: str, seed: int,
@@ -414,23 +579,27 @@ class ComfyUIProvider(ImageProvider):
             if not source_path.is_file():
                 raise RuntimeError("定稿分镜图片文件不存在")
             source_filename = f"storyboard_video_{uuid.uuid4().hex[:12]}{source_path.suffix.lower()}"
-            shutil.copy2(source_path, COMFYUI_DIR / "input" / source_filename)
-            workflow = self.build_video_workflow(
-                source_filename, prompt, negative_prompt, seed, width, height,
-                frames, fps, steps,
-            )
-            async with httpx.AsyncClient(timeout=30.0) as client:
+            input_dir = self._input_dir()
+            staged_path = input_dir / source_filename
+            if staged_path.resolve() != source_path.resolve():
+                shutil.copy2(source_path, staged_path)
+            async with self._client() as client:
                 await self.ensure_running(client)
+                source_filename = await self._publish_input(client, staged_path, source_filename)
+                workflow = self.build_video_workflow(
+                    source_filename, prompt, negative_prompt, seed, width, height,
+                    frames, fps, steps,
+                )
                 for node, model_type, filename in (
                     ("CheckpointLoaderSimple", "ckpt_name", "ltxv-2b-0.9.8-distilled-fp8.safetensors"),
                     ("CLIPLoader", "clip_name", "t5xxl_fp8_e4m3fn_scaled.safetensors"),
                 ):
-                    response = await client.get(BASE_URL + f"/object_info/{node}")
+                    response = await client.get(self.base_url + f"/object_info/{node}")
                     response.raise_for_status()
                     options = self._models_from_object_info(response.json(), node)
                     if filename not in options:
                         raise RuntimeError(f"缺少视频模型 {filename}，请安装到对应 ComfyUI 模型目录")
-                object_info = (await client.get(BASE_URL + "/object_info")).json()
+                object_info = (await client.get(self.base_url + "/object_info")).json()
                 missing_nodes = [
                     node for node in (
                         "LTXVImgToVideo", "LTXVConditioning", "LTXVScheduler",
@@ -445,7 +614,9 @@ class ComfyUIProvider(ImageProvider):
 
                 async def listen_progress():
                     nonlocal socket
-                    socket = await websockets.connect(f"ws://127.0.0.1:8188/ws?clientId={client_id}", max_size=2**20)
+                    socket = await websockets.connect(
+                        self.ws_endpoint(client_id), max_size=2**20, **self._ws_kwargs()
+                    )
                     async for raw in socket:
                         if not isinstance(raw, str):
                             continue
@@ -471,26 +642,26 @@ class ComfyUIProvider(ImageProvider):
                     listener = asyncio.create_task(listen_progress())
                     await progress_callback(0, "已提交 LTX-Video 工作流")
                 try:
-                    response = await client.post(BASE_URL + "/prompt", json={"prompt": workflow, "client_id": client_id})
+                    response = await client.post(self.base_url + "/prompt", json={"prompt": workflow, "client_id": client_id})
                     if response.is_error:
                         raise RuntimeError(f"ComfyUI 拒绝视频工作流：{response.text[:1200]}")
                     prompt_id = response.json()["prompt_id"]
                     waited = 0
-                    while waited < MAX_WAIT_SECONDS:
+                    while waited < self.job_timeout_seconds:
                         await asyncio.sleep(3)
                         waited += 3
                         if cancel_callback and cancel_callback():
-                            await client.post(BASE_URL + "/interrupt")
-                            await client.post(BASE_URL + "/queue", json={"delete": [prompt_id]})
+                            await client.post(self.base_url + "/interrupt")
+                            await client.post(self.base_url + "/queue", json={"delete": [prompt_id]})
                             raise RuntimeError("GENERATION_CANCELLED_BY_USER")
-                        history = (await client.get(BASE_URL + f"/history/{prompt_id}")).json()
+                        history = (await client.get(self.base_url + f"/history/{prompt_id}")).json()
                         if prompt_id not in history:
                             continue
                         entry = history[prompt_id]
                         if entry.get("status", {}).get("status_str") == "error":
                             raise RuntimeError("ComfyUI 视频生成失败：" + json.dumps(entry["status"], ensure_ascii=False)[:1200])
                         video = entry["outputs"]["13"]["gifs"][0]
-                        result = await client.get(BASE_URL + "/view", params={"filename": video["filename"], "subfolder": video.get("subfolder", ""), "type": video["type"]})
+                        result = await client.get(self.base_url + "/view", params={"filename": video["filename"], "subfolder": video.get("subfolder", ""), "type": video["type"]})
                         result.raise_for_status()
                         if progress_callback:
                             await progress_callback(100, "MP4 编码完成")
@@ -528,34 +699,40 @@ class ComfyUIProvider(ImageProvider):
         paths = list(reference_paths or [])
         if reference_path and not paths:
             paths = [reference_path]
-        reference_filenames = []
         paths = [Path(p) for p in paths[:3]]  # Omni 最多 3 张
         missing = [str(path) for path in paths if not path.is_file()]
         if missing:
             raise RuntimeError(f"参考图文件不存在，已停止提交: {', '.join(missing)}")
+        input_dir = self._input_dir()
+        staged: list[tuple[Path, str]] = []
         for i, src in enumerate(paths):
             if len(paths) > 1 and not model_name.startswith("fast:sd15:"):
                 # Z-Image 多参考 latent 必须同尺寸；IPAdapter 不需要这项处理。
                 from PIL import Image
                 name = f"ref_norm_{i}_{src.stem}.png"
-                dst = COMFYUI_DIR / "input" / name
+                dst = input_dir / name
                 with Image.open(src) as im:
                     if im.size != (1024, 1024) or not dst.exists():
                         im.convert("RGB").resize((1024, 1024), Image.LANCZOS).save(dst)
-                reference_filenames.append(name)
+                staged.append((dst, name))
             else:
-                dst = COMFYUI_DIR / "input" / src.name
+                dst = input_dir / src.name
                 if not dst.exists() or dst.stat().st_size != src.stat().st_size:
-                    shutil.copy2(src, dst)
-                reference_filenames.append(src.name)
-        async with httpx.AsyncClient(timeout=30.0) as client:
+                    if src.resolve() != dst.resolve():
+                        shutil.copy2(src, dst)
+                staged.append((dst, src.name))
+        async with self._client() as client:
             await self.ensure_running(client)
+            reference_filenames = [
+                await self._publish_input(client, local_path, name)
+                for local_path, name in staged
+            ]
             family, filename = self._model_spec(model_name)
             loader = (
                 "CheckpointLoaderSimple" if family in ("sdxl", "sdxl_turbo", "sd15", "sd15_lcm")
                 else "UnetLoaderGGUF" if model_name.startswith("gguf:") else "UNETLoader"
             )
-            model_response = await client.get(BASE_URL + f"/object_info/{loader}")
+            model_response = await client.get(self.base_url + f"/object_info/{loader}")
             model_response.raise_for_status()
             available_models = self._models_from_object_info(
                 model_response.json(), loader
@@ -566,14 +743,14 @@ class ComfyUIProvider(ImageProvider):
                 )
             if family == "z_image":
                 clip_name = CLIP_MODEL_LIGHT if model_name.startswith("gguf:") else CLIP_MODEL
-                clip_response = await client.get(BASE_URL + "/object_info/CLIPLoader")
+                clip_response = await client.get(self.base_url + "/object_info/CLIPLoader")
                 clip_response.raise_for_status()
                 clips = self._models_from_object_info(clip_response.json(), "CLIPLoader")
                 if clip_name not in clips:
                     raise RuntimeError(f"ComfyUI 中不存在所需文本编码器: {clip_name}")
             if family == "sd15_lcm" and reference_filenames:
                 for node in ("IPAdapterUnifiedLoader", "IPAdapterAdvanced"):
-                    response = await client.get(BASE_URL + f"/object_info/{node}")
+                    response = await client.get(self.base_url + f"/object_info/{node}")
                     response.raise_for_status()
                     if node not in response.json():
                         raise RuntimeError(f"ComfyUI 未加载所需节点: {node}，请重启 ComfyUI")
@@ -601,8 +778,7 @@ class ComfyUIProvider(ImageProvider):
             async def listen_progress():
                 nonlocal socket
                 socket = await websockets.connect(
-                    f"ws://127.0.0.1:8188/ws?clientId={client_id}",
-                    max_size=2**20,
+                    self.ws_endpoint(client_id), max_size=2**20, **self._ws_kwargs()
                 )
                 async for raw in socket:
                     if not isinstance(raw, str):
@@ -644,7 +820,7 @@ class ComfyUIProvider(ImageProvider):
                 await progress_callback(2, "正在提交到 ComfyUI")
             try:
                 r = await client.post(
-                    BASE_URL + "/prompt",
+                    self.base_url + "/prompt",
                     json={"prompt": workflow, "client_id": client_id},
                 )
                 if r.is_error:
@@ -659,15 +835,15 @@ class ComfyUIProvider(ImageProvider):
                 prompt_id = r.json()["prompt_id"]
 
                 waited = 0
-                while waited < MAX_WAIT_SECONDS:
+                while waited < self.job_timeout_seconds:
                     await asyncio.sleep(3)
                     waited += 3
                     if cancel_callback and cancel_callback():
                         # 同时处理正在采样和仍在 ComfyUI 内部排队的情况。
-                        await client.post(BASE_URL + "/interrupt")
-                        await client.post(BASE_URL + "/queue", json={"delete": [prompt_id]})
+                        await client.post(self.base_url + "/interrupt")
+                        await client.post(self.base_url + "/queue", json={"delete": [prompt_id]})
                         raise RuntimeError("GENERATION_CANCELLED_BY_USER")
-                    h = await client.get(BASE_URL + f"/history/{prompt_id}")
+                    h = await client.get(self.base_url + f"/history/{prompt_id}")
                     history = h.json()
                     if prompt_id not in history:
                         continue
@@ -680,7 +856,7 @@ class ComfyUIProvider(ImageProvider):
                         await progress_callback(100, "解码与放大图片")
                     img = entry["outputs"]["10"]["images"][0]
                     r = await client.get(
-                        BASE_URL + "/view",
+                        self.base_url + "/view",
                         params={
                             "filename": img["filename"],
                             "subfolder": img.get("subfolder", ""),
