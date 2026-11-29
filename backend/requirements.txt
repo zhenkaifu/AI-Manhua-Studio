@@ -8,3 +8,5 @@ sqlalchemy
 python-multipart
 websockets
 pypdf
+# 测试基线（backend/tests/）：pytest + FastAPI TestClient(httpx)
+pytest
