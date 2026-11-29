@@ -3,6 +3,7 @@ import { computed, ref, watch } from 'vue';
 import { api } from '../../services/api';
 import SvgIcon from '../SvgIcon.vue';
 import ShotVoicePanel from '../ShotVoicePanel.vue';
+import EpisodeVoicePanel from '../EpisodeVoicePanel.vue';
 const props = defineProps({ projectId: String, state: Object, episodeId: String, episodes: Array });
 const emit = defineEmits(['refresh', 'error', 'select-episode']);
 const episode = ref(null); const shots = ref([]); const selectedId = ref(''); const busy = ref(false); const links = ref([]); const quality = ref(null);
@@ -22,10 +23,71 @@ defineExpose({ save });
   <div>
     <div class="storyboard-toolbar"><select :value="episodeId" @change="emit('select-episode', $event.target.value)"><option v-for="e in episodes" :key="e.id" :value="e.id">第 {{ e.episode_number }} 集 · {{ e.title }}</option></select><div><button class="btn secondary small" :disabled="!shots.length" @click="autoLink">重新关联资产</button><button class="btn secondary small" :disabled="!shots.length" @click="checkQuality">分镜检查</button><button class="btn primary small" :disabled="busy || !episodeId" @click="generate"><SvgIcon name="spark" :size="15" />{{ busy ? 'AI 分镜中…' : shots.length ? '重新生成分镜' : '从剧本生成分镜' }}</button></div></div>
     <div v-if="quality" class="quality-box"><strong>{{ quality.summary }}</strong><span v-for="(issue, i) in quality.issues" :key="i">{{ issue.location }}：{{ issue.issue }}</span></div>
+    <!-- 整集配音工作台：逐镜真实阶段状态 + 整集批量配音（P1） -->
+    <EpisodeVoicePanel
+      v-if="episodeId"
+      :episode-id="episodeId"
+      :episodes="episodes || []"
+      @error="emit('error', $event)"
+      @refresh="emit('refresh')"
+      @select-episode="emit('select-episode', $event)"
+    />
+
     <section v-if="!shots.length" class="empty-content"><SvgIcon name="grid" :size="29" /><h3>本集还没有分镜</h3><p>已审批剧本会转换为镜头列表，每个镜头都可以独立编辑、排序和复制。</p><button class="btn primary" :disabled="busy" @click="generate">生成 AI 分镜</button></section>
     <div v-else class="storyboard-workspace">
-      <section class="shot-list"><div class="shot-list-head"><span>镜头列表</span><strong>{{ shots.length }} 镜 · {{ shots.reduce((n, s) => n + s.duration, 0) }} 秒</strong></div><button v-for="shot in shots" :key="shot.id" :class="{ active: selectedId === shot.id }" class="shot-list-item" @click="selectedId = shot.id"><span class="shot-index">{{ String(shot.shot_index).padStart(2, '0') }}</span><span><strong>{{ shot.scene || '未命名场景' }}</strong><small>{{ shot.camera }} · {{ shot.duration }} 秒</small><p>{{ shot.action }}</p></span><i v-if="shot.production_outdated" title="需要复核"></i></button></section>
-      <section v-if="selected" class="shot-detail"><div class="detail-heading"><div><span>SHOT {{ String(selected.shot_index).padStart(2, '0') }}</span><h3>镜头详情</h3></div><div><button class="icon-btn" title="上移" @click="move(-1)">↑</button><button class="icon-btn" title="下移" @click="move(1)">↓</button><button class="btn secondary small" @click="duplicate">复制镜头</button></div></div><div class="detail-form"><div class="form-grid"><label>场景描述<input v-model="selected.scene" /></label><label>景别 / 角度<select v-model="selected.camera"><option>wide shot</option><option>medium shot</option><option>close-up</option><option>low angle</option><option>high angle</option></select></label></div><div class="form-grid"><label>预计时长（秒）<input type="number" v-model.number="selected.duration" /></label><label>出场角色<input :value="selected.characters.join('、')" @change="selected.characters = $event.target.value.split(/[、,，]/).filter(Boolean)" /></label></div><label>人物动作与画面<textarea v-model="selected.action"></textarea></label><label>对白<textarea v-model="selected.dialogue"></textarea></label><label>英文视觉提示词<textarea v-model="selected.visual_prompt" class="prompt-input"></textarea></label><div class="reference-preview"><span>关联资产参考</span><div v-if="!links.length" class="muted">暂无关联，请点击“重新关联资产”。</div><div v-for="link in links" :key="link.id" class="reference-item"><img v-if="link.reference_asset_id" :src="api.assetFileUrl(link.reference_asset_id)" /><div><strong>{{ link.mention_text }} → {{ link.entity_name || '未关联' }}</strong><small>{{ link.entity_type === 'character' ? '角色' : '场景' }} · {{ link.status }}</small></div></div></div><div class="detail-actions"><span>保存只修改当前镜头，并保留已有图像历史。</span><button class="btn primary small" @click="save">保存当前镜头</button></div></div></div><div class="voice-panel-wrap"><ShotVoicePanel :shot-id="selected.id" :shot-index="selected.shot_index" :dialogue="selected.dialogue" @error="emit('error', $event)" /></div></section>
+      <section class="shot-list">
+        <div class="shot-list-head"><span>镜头列表</span><strong>{{ shots.length }} 镜 · {{ shots.reduce((n, s) => n + (s.duration || 0), 0) }} 秒</strong></div>
+        <button v-for="shot in shots" :key="shot.id" :class="{ active: selectedId === shot.id }" class="shot-list-item" @click="selectedId = shot.id">
+          <span class="shot-index">{{ String(shot.shot_index).padStart(2, '0') }}</span>
+          <span>
+            <strong>{{ shot.scene || '未命名场景' }}</strong>
+            <small>{{ shot.camera }} · {{ shot.duration }} 秒</small>
+            <p>{{ shot.action }}</p>
+          </span>
+          <i v-if="shot.production_outdated" title="需要复核"></i>
+        </button>
+      </section>
+      <section v-if="selected" class="shot-detail">
+        <div class="detail-heading">
+          <div><span>SHOT {{ String(selected.shot_index).padStart(2, '0') }}</span><h3>镜头详情</h3></div>
+          <div>
+            <button class="icon-btn" title="上移" @click="move(-1)">↑</button>
+            <button class="icon-btn" title="下移" @click="move(1)">↓</button>
+            <button class="btn secondary small" @click="duplicate">复制镜头</button>
+          </div>
+        </div>
+        <div class="detail-form">
+          <div class="form-grid">
+            <label>场景描述<input v-model="selected.scene" /></label>
+            <label>景别 / 角度<select v-model="selected.camera"><option>wide shot</option><option>medium shot</option><option>close-up</option><option>low angle</option><option>high angle</option></select></label>
+          </div>
+          <div class="form-grid">
+            <label>预计时长（秒）<input type="number" v-model.number="selected.duration" /></label>
+            <label>出场角色<input :value="(selected.characters || []).join('、')" @change="selected.characters = $event.target.value.split(/[、,，]/).filter(Boolean)" /></label>
+          </div>
+          <label>人物动作与画面<textarea v-model="selected.action"></textarea></label>
+          <label>对白<textarea v-model="selected.dialogue"></textarea></label>
+          <label>英文视觉提示词<textarea v-model="selected.visual_prompt" class="prompt-input"></textarea></label>
+          <div class="reference-preview">
+            <span>关联资产参考</span>
+            <div v-if="!links.length" class="muted">暂无关联，请点击“重新关联资产”。</div>
+            <div v-for="link in links" :key="link.id" class="reference-item">
+              <img v-if="link.reference_asset_id" :src="api.assetFileUrl(link.reference_asset_id)" />
+              <div>
+                <strong>{{ link.mention_text }} → {{ link.entity_name || '未关联' }}</strong>
+                <small>{{ link.entity_type === 'character' ? '角色' : '场景' }} · {{ link.status }}</small>
+              </div>
+            </div>
+          </div>
+          <div class="detail-actions">
+            <span>保存只修改当前镜头，并保留已有图像历史。</span>
+            <button class="btn primary small" @click="save">保存当前镜头</button>
+          </div>
+        </div>
+        <div class="voice-panel-wrap">
+          <ShotVoicePanel :shot-id="selected.id" :shot-index="selected.shot_index" :dialogue="selected.dialogue" @error="emit('error', $event)" />
+        </div>
+      </section>
     </div>
   </div>
 </template>

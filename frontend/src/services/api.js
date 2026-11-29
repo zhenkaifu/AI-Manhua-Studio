@@ -141,6 +141,9 @@ export const api = {
   retryVoiceJob: (jid) => req(`/voice-jobs/${jid}/retry`, { method: "POST" }),
   voiceFileUrl: (vid) => `${API}/voices/${vid}/file`,
 
+  /** 任务是否仍可观察（排队 / 运行）。前端据此决定是否轮询，不推测进度。 */
+  isJobActive: (job) => !!job && ["pending", "running"].includes(job.status),
+
   // 试听：返回 Blob URL（短音频、不落库）。失败时抛出后端的中文 detail。
   async previewVoice(sid, data = {}) {
     const r = await fetch(`${API}/shots/${sid}/voice-preview`, {
@@ -164,6 +167,25 @@ export const api = {
   episodeVideos: (eid) => req(`/episodes/${eid}/videos`),
   generateVideo: (sid, data) => json("POST", `/shots/${sid}/generate-video`, data),
   generateAllVideos: (eid, data) => json("POST", `/episodes/${eid}/generate-videos`, data),
+
+  // Episode Export（P2 · FFmpeg 整集合成与导出）
+  // 字段严格对齐后端 episode_export_service：
+  //   job       → {id,status,progress,progress_message,error_message,export_id,export_version}
+  //   preflight → {ready,missing[],notes[],total_duration,ffmpeg{available,detail}}
+  //   export    → {id,version,file_size,duration,width,height,fps,subtitle_mode,notes,file_url,subtitle_url}
+  exportConfig: () => req("/export-config"),
+  exportPreflight: (eid, preferVideo = true) =>
+    req(`/episodes/${eid}/export/preflight?prefer_video=${preferVideo ? "true" : "false"}`),
+  createExport: (eid, data = {}) => json("POST", `/episodes/${eid}/export`, data),
+  listExports: (eid) => req(`/episodes/${eid}/exports`),
+  exportJob: (jid) => req(`/episode-export-jobs/${jid}`),
+  cancelExportJob: (jid) =>
+    req(`/episode-export-jobs/${jid}/cancel`, { method: "POST" }),
+  retryExportJob: (jid) =>
+    req(`/episode-export-jobs/${jid}/retry`, { method: "POST" }),
+  getExport: (xid) => req(`/episode-exports/${xid}`),
+  exportFileUrl: (xid) => `${API}/episode-exports/${xid}/file`,
+  exportSubtitleUrl: (xid) => `${API}/episode-exports/${xid}/subtitle`,
 
   // Production Management System
   dashboard: () => req("/dashboard"),

@@ -11,7 +11,7 @@
  *   - 生成的版本只增不改：重新生成只追加版本，选版是显式操作。
  */
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
-import { api } from '../../services/api';
+import { api } from '../services/api';
 
 const props = defineProps({
   shotId: { type: String, default: '' },

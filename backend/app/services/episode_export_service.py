@@ -318,7 +318,17 @@ def _ffmpeg_status() -> dict:
 
 def _snapshot(manifest: dict, options: dict) -> str:
     """冻结本次导出的全部参数与逐镜头素材，排队期间改动素材不会让任务漂移。"""
-    return json.dumps({**options, "shots": manifest["shots"]}, ensure_ascii=False)
+    return json.dumps(
+        {
+            **options,
+            "shots": manifest["shots"],
+            # 素材降级事实必须一起冻结：否则 run_job 只拿得到「运行期」临时说明，
+            # EpisodeExport.notes 会丢掉「某镜没有视频、用定稿图定格」这类关键信息，
+            # 用户事后无法核对成片里那一镜究竟用了什么素材。
+            "manifest_notes": list(manifest.get("notes") or []),
+        },
+        ensure_ascii=False,
+    )
 
 
 def _job_config(job: GenerationJob) -> dict:
@@ -1027,7 +1037,9 @@ def run_job(job_id: str) -> None:
 
         ff.ensure_available()
         specs: list[dict] = config["shots"]
-        notes: list[str] = []
+        # 以任务快照里冻结的素材降级说明为起点（创建任务时体检的结论），
+        # 再叠加本次实际运行中发现的问题；旧任务快照没有该字段时按空处理。
+        notes: list[str] = [str(item) for item in (config.get("manifest_notes") or [])]
         subtitle_mode = str(config.get("subtitle_mode") or "burned")
         font = ff.resolve_subtitle_font()
         burned = subtitle_mode == "burned"
