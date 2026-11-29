@@ -88,6 +88,8 @@ export const api = {
     fd.append("file", file);
     return req(`/projects/${pid}/audio-assets`, { method: "POST", body: fd });
   },
+  // BGM 试听：音频素材同样经 /assets/{id}/file 提供文件，避免再开一条重复路由
+  audioFileUrl: (aid) => `${API}/assets/${aid}/file`,
 
   // Extraction
   extract: (pid, novel) => json("POST", `/projects/${pid}/extract`, { novel }),
@@ -196,6 +198,9 @@ export const api = {
   episodeVideos: (eid) => req(`/episodes/${eid}/videos`),
   generateVideo: (sid, data) => json("POST", `/shots/${sid}/generate-video`, data),
   generateAllVideos: (eid, data) => json("POST", `/episodes/${eid}/generate-videos`, data),
+  // 点击「生成视频」前的只读配音体检：不建任务、不改任何记录。
+  // 返回 {status, has_dialogue, voice_duration, suggested_duration, notice, blocking, ...}
+  videoVoiceCheck: (sid) => req(`/shots/${sid}/video-voice-check`),
 
   // Episode Export（P2 · FFmpeg 整集合成与导出）
   // 字段严格对齐后端 episode_export_service：

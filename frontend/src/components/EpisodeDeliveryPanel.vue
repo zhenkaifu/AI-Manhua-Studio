@@ -48,6 +48,8 @@ const options = ref({
   subtitle_mode: 'burned',
   prefer_video: true,
   bgm_asset_id: '',
+  // 留空表示「沿用 backend/.env 的默认音量」；填了才冻结进任务快照。
+  bgm_volume: null,
   width: null,
   height: null,
   fps: null,
@@ -70,6 +72,27 @@ const showRealProgress = computed(
   () => activeJob.value?.status === 'running' && (activeJob.value?.progress || 0) > 0
 );
 const ffmpegReady = computed(() => capability.value?.available === true);
+/** 后端默认 BGM 音量（只用于展示与输入框占位，不在这里硬编码数值）。 */
+const defaultBgmVolume = computed(() => capability.value?.defaults?.bgm_volume ?? null);
+/** 本次导出真正会使用的音量：作者填了就用作者的，否则后端默认。 */
+const effectiveBgmVolume = computed(() =>
+  Number.isFinite(Number(options.value.bgm_volume)) && options.value.bgm_volume !== null
+    ? Number(options.value.bgm_volume)
+    : defaultBgmVolume.value
+);
+/** 最近一次成功完成的成片：用来在任务结束后给作者一个明确的完成回执。 */
+const latestExport = computed(() => exports.value[0] || null);
+/**
+ * 「最近一次合成已完成」的回执。
+ *
+ * 为什么需要它：任务进行中时进度条与阶段文案挂在 ``activeJob`` 上，
+ * 一旦变成 completed，``active_job`` 立刻为空、整块 UI 直接消失——
+ * 作者只看到「什么都没了」，无法确认到底成功还是被取消。
+ * 因此这里如实展示最近一次任务的结果与对应版本号（不伪造时间感）。
+ */
+const justFinished = computed(
+  () => !activeJob.value && latestJob.value?.status === 'completed'
+);
 /** 选中了 BGM 但后端体检判定不可用（不存在 / 非音频 / 文件丢失）时的原因。 */
 const bgmProblem = computed(() => {
   const bgm = preflight.value?.bgm;
@@ -83,6 +106,13 @@ const canExport = computed(
     !bgmProblem.value &&
     !activeJob.value
 );
+/** 选了 BGM 但项目里已经没有这条素材（被删 / 换了项目）：必须提示重选。 */
+const bgmMissing = computed(
+  () =>
+    Boolean(options.value.bgm_asset_id) &&
+    !audioLoading.value &&
+    !audioAssets.value.some((item) => item.id === options.value.bgm_asset_id)
+);
 const blocker = computed(() => {
   if (!ffmpegReady.value) {
     return capability.value?.detail || '未检测到本地 FFmpeg，无法合成整集成片';
@@ -93,6 +123,7 @@ const blocker = computed(() => {
       .map((m) => `镜头 ${m.shot_index}（${m.reason}）`)
       .join('；')}`;
   }
+  if (bgmMissing.value) return '所选背景音乐已不在项目音频素材中，请重新选择或重新上传';
   if (bgmProblem.value) return bgmProblem.value;
   if (activeJob.value) {
     return `该集已有进行中的导出任务（${STATUS_LABEL[activeJob.value.status] || activeJob.value.status}），请等待完成或先停止`;
@@ -182,9 +213,12 @@ async function onBgmPicked(event) {
     const asset = await api.uploadAudioAsset(props.projectId, file);
     await loadAudioAssets();
     // 上传即选中：创作者刚上传的文件通常就是这次要用的 BGM
+    // 赋值会触发下面的 watch 自动刷新体检；这里不再重复请求，
+    // 否则一次上传会打两遍 preflight（素材多时明显卡顿）。
     options.value.bgm_asset_id = asset.id;
-    notice.value = `已上传背景音乐（${(asset.file_size / 1024).toFixed(0)} KB），已自动选为本次 BGM。`;
-    await loadPreflight();
+    notice.value = asset.is_audio === false
+      ? '已上传音频素材，但后端判定它不是音频文件，无法作为背景音乐'
+      : `已上传背景音乐（${fmtKb(asset.file_size)}），已自动选为本次 BGM。`;
   } catch (e) {
     error.value = e.message;
   } finally {
@@ -204,7 +238,16 @@ function payload() {
     subtitle_mode: options.value.subtitle_mode,
     prefer_video: options.value.prefer_video,
   };
-  if (options.value.bgm_asset_id) data.bgm_asset_id = options.value.bgm_asset_id;
+  if (options.value.bgm_asset_id) {
+    data.bgm_asset_id = options.value.bgm_asset_id;
+    // 音量只在「确实选了 BGM」且作者填了合法值时才提交；
+    // 留空表示使用 backend/.env 默认值，绝不在前端硬编码。
+    const volume = Number(options.value.bgm_volume);
+    if (options.value.bgm_volume !== null && options.value.bgm_volume !== ''
+        && Number.isFinite(volume) && volume >= 0 && volume <= 1) {
+      data.bgm_volume = volume;
+    }
+  }
   // 留空表示使用 backend/.env 默认值，不在这里硬编码分辨率
   for (const key of ['width', 'height', 'fps']) {
     const value = Number(options.value[key]);
@@ -268,6 +311,27 @@ function downloadUrl(item) {
   return api.exportFileUrl(item.id);
 }
 
+/** BGM 音量输入：只做范围纠偏，不触发 preflight（音量不影响能否导出）。 */
+function onBgmVolumeInput(event) {
+  const raw = event.target.value;
+  if (raw === '') {
+    options.value.bgm_volume = null;
+    return;
+  }
+  const value = Number(raw);
+  options.value.bgm_volume = Number.isFinite(value)
+    ? Math.min(1, Math.max(0, value))
+    : null;
+}
+
+/** 清空 BGM 选择（保留素材本身，只是本次不混入音乐）。 */
+function clearBgm() {
+  options.value.bgm_asset_id = '';
+}
+
+/** 素材显示名：后端只存服务端生成的文件名，作者可据此区分多条 BGM。 */
+const bgmFileName = (item) => (item.file_path || '').split('/').pop() || item.id;
+
 watch(
   () => props.episodeId,
   () => {
@@ -281,7 +345,9 @@ watch(
 
 watch(
   () => [options.value.prefer_video, options.value.subtitle_mode, options.value.bgm_asset_id],
-  () => loadPreflight()
+  () => {
+    loadPreflight();
+  }
 );
 
 onMounted(async () => {
@@ -361,6 +427,43 @@ defineExpose({ load, refreshAll });
         >
           重新合成
         </button>
+      </div>
+    </div>
+
+    <!-- 完成回执：任务一结束 active_job 就为空，没有这块作者看不到「做完了没」 -->
+    <div v-else-if="justFinished" class="ed-job done">
+      <div class="ed-job-head">
+        <span class="ed-state completed">已完成</span>
+        <strong>
+          {{ latestExport
+            ? `整集 MP4 第 v${latestExport.version} 版已生成`
+            : (latestJob.progress_message || '整集 MP4 已生成') }}
+        </strong>
+        <span v-if="latestExport?.duration" class="ed-percent">
+          {{ latestExport.duration.toFixed(1) }} 秒
+        </span>
+      </div>
+      <p class="ed-hint">
+        {{ latestExport
+          ? `最近一次合成已完成，成片保存为 v${latestExport.version}；旧版本仍保留在下方列表里，不会被覆盖。`
+          : '最近一次合成任务已结束，正在读取成片信息…' }}
+      </p>
+      <div class="ed-job-actions">
+        <a v-if="latestExport" class="btn secondary small" :href="downloadUrl(latestExport)" download>
+          下载 MP4
+        </a>
+        <a
+          v-if="latestExport?.subtitle_path"
+          class="btn ghost small"
+          :href="api.exportSubtitleUrl(latestExport.id)"
+          download
+        >下载外挂字幕</a>
+        <span v-if="latestExport && !latestExport.config?.bgm_asset_id" class="ed-hint">
+          本次成片未混入 BGM
+        </span>
+        <span v-else-if="latestExport?.config?.bgm_asset_id" class="ed-hint">
+          已混入 BGM（音量 {{ latestExport.config?.bgm_volume ?? '默认' }}）
+        </span>
       </div>
     </div>
 
@@ -460,7 +563,11 @@ defineExpose({ load, refreshAll });
         <select v-model="options.bgm_asset_id" :disabled="!!activeJob || submitting || uploadingBgm">
           <option value="">不使用背景音乐</option>
           <option v-for="item in audioAssets" :key="item.id" :value="item.id">
-            {{ item.file_path?.split('/').pop() }} · {{ fmtKb(item.file_size) }}
+            {{ bgmFileName(item) }} · {{ fmtKb(item.file_size) }}
+          </option>
+          <!-- 选中的素材已被删除时仍要如实显示，避免下拉框静默跳回「不使用」 -->
+          <option v-if="bgmMissing" :value="options.bgm_asset_id">
+            {{ options.bgm_asset_id }}（已不在项目音频素材中）
           </option>
         </select>
         <button
@@ -471,6 +578,15 @@ defineExpose({ load, refreshAll });
         >
           {{ uploadingBgm ? '正在上传…' : '上传音频素材' }}
         </button>
+        <button
+          v-if="options.bgm_asset_id"
+          class="btn ghost small"
+          type="button"
+          :disabled="!!activeJob || submitting"
+          @click="clearBgm"
+        >
+          取消选择
+        </button>
         <input
           ref="bgmInput"
           class="ed-bgm-input"
@@ -480,14 +596,47 @@ defineExpose({ load, refreshAll });
           @change="onBgmPicked"
         />
       </div>
+
+      <!-- 音量：提交 bgm_volume；留空表示沿用 backend/.env 默认值 -->
+      <div class="ed-bgm-volume">
+        <label>
+          音乐音量（0–1）
+          <input
+            :value="options.bgm_volume ?? ''"
+            type="number"
+            min="0"
+            max="1"
+            step="0.01"
+            :placeholder="defaultBgmVolume == null ? '默认' : String(defaultBgmVolume)"
+            :disabled="!options.bgm_asset_id || !!activeJob || submitting"
+            @input="onBgmVolumeInput"
+          />
+        </label>
+        <span class="ed-hint">
+          本次将按
+          <strong>{{ effectiveBgmVolume == null ? '后端默认' : effectiveBgmVolume }}</strong>
+          音量混入（人声与逐镜配音保持在原始音量）。
+        </span>
+      </div>
+
+      <!-- 试听：选了 BGM 就能直接确认是不是这首歌，不用先导出 -->
+      <audio
+        v-if="options.bgm_asset_id && !bgmMissing"
+        class="ed-bgm-audio"
+        :src="api.audioFileUrl(options.bgm_asset_id)"
+        controls
+        preload="none"
+      ></audio>
+
       <p v-if="audioLoading" class="ed-hint">正在读取项目音频素材…</p>
       <p v-else-if="!audioAssets.length" class="ed-hint">
         项目还没有音频素材。支持 MP3 / WAV / OGG / FLAC / AAC / M4A，上传后即可在下拉框选择。
       </p>
-      <p v-if="bgmProblem" class="error ed-bgm-error">{{ bgmProblem }}</p>
+      <p v-if="bgmMissing" class="error ed-bgm-error">{{ blocker }}</p>
+      <p v-else-if="bgmProblem" class="error ed-bgm-error">{{ bgmProblem }}</p>
       <p v-else-if="options.bgm_asset_id && preflight?.bgm?.ok" class="ed-hint">
         已选择 BGM（{{ preflight.bgm.mime_type }}，{{ fmtKb(preflight.bgm.file_size) }}），
-        提交导出时会冻结进任务快照。
+        提交导出时会连同 {{ effectiveBgmVolume }} 音量一起冻结进任务快照。
       </p>
     </div>
 
@@ -526,6 +675,11 @@ defineExpose({ load, refreshAll });
           <span class="ed-mode">
             {{ item.subtitle_mode === 'burned' ? '烧录字幕' : item.subtitle_mode === 'soft' ? '软字幕' : '无字幕' }}
           </span>
+          <span class="ed-mode">
+            {{ item.config?.bgm_asset_id
+              ? `BGM ${item.config?.bgm_volume ?? '默认'}`
+              : '无 BGM' }}
+          </span>
         </div>
         <p v-if="item.notes" class="ed-version-notes">{{ item.notes }}</p>
         <video
@@ -563,6 +717,7 @@ defineExpose({ load, refreshAll });
 .ed-notice{font-size:12px;color:#236a47;background:#edf8f2;border-radius:8px;padding:9px 12px;margin:12px 0 0}
 .ed-job{margin-top:14px;padding:14px;border:1px solid #c8d2f2;background:#f7f9ff;border-radius:10px}
 .ed-job.finished{border-color:#f0d0cc;background:#fff8f7}
+.ed-job.done{border-color:#cee7d9;background:#f5fbf8}
 .ed-job-head{display:flex;gap:10px;align-items:center;flex-wrap:wrap;font-size:13px}
 .ed-job-head strong{font-size:13px}
 .ed-percent{margin-left:auto;font-weight:700;color:var(--accent)}
@@ -592,6 +747,12 @@ defineExpose({ load, refreshAll });
 .ed-bgm-head strong{font-size:12px}
 .ed-bgm-row{display:flex;gap:9px;align-items:center;flex-wrap:wrap}
 .ed-bgm-row select{flex:1 1 260px;min-height:34px;font-size:12px}
+.ed-bgm-volume{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-top:9px}
+.ed-bgm-volume label{display:flex;align-items:center;gap:7px;font-size:11px;color:var(--text-secondary)}
+.ed-bgm-volume input{width:110px;min-height:32px;font-size:12px}
+.ed-bgm-volume .ed-hint{margin:0}
+.ed-bgm-volume strong{color:var(--accent)}
+.ed-bgm-audio{display:block;width:100%;max-width:420px;margin-top:9px;height:34px}
 /* 原生 file input 隐藏，用按钮触发（样式统一，键盘仍可通过按钮访问） */
 .ed-bgm-input{display:none}
 .ed-bgm p{margin:8px 0 0}
@@ -613,5 +774,5 @@ defineExpose({ load, refreshAll });
 .ed-empty{padding:34px 18px;text-align:center;color:var(--text-secondary);font-size:12px}
 .btn.small{font-size:11px;padding:7px 11px}
 @media(max-width:900px){.ed-form{grid-template-columns:repeat(2,minmax(0,1fr))}}
-@media(max-width:600px){.ed-form{grid-template-columns:1fr}.ed-version-actions .ed-hint{margin-left:0;width:100%}}
+@media(max-width:600px){.ed-form{grid-template-columns:1fr}.ed-version-actions .ed-hint{margin-left:0;width:100%}.ed-bgm-audio{max-width:none}}
 </style>

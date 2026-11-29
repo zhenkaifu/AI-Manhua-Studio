@@ -18,7 +18,11 @@ from app.database.models import (
 )
 from app.services.episode_service import get_shot
 from app.services.image_generation_service import _job_out
-from app.services.voice_generation_service import VOICE_TAIL_PADDING
+from app.services.voice_generation_service import (
+    VOICE_TAIL_PADDING,
+    _suggest_duration,
+    _suggest_shot_duration,
+)
 
 DEFAULT_MOTION_PROMPT = (
     "clearly visible natural body movement, gentle blinking, hair and clothes swaying, "
@@ -241,6 +245,18 @@ def episode_videos(db: Session, episode_id: str) -> dict:
             GenerationJob.target_type == "video", GenerationJob.target_id == shot.id,
             GenerationJob.status.in_(["pending", "running"]),
         ).first()
+        # 「最近一次视频任务」：失败 / 已取消 / 已完成也必须能回到前端。
+        # 只查 pending/running 会让一次失败的生成在界面上彻底消失——作者看不到
+        # 失败原因、也没有重试入口，只能干等，是必须堵上的死局。
+        last = (
+            db.query(GenerationJob)
+            .filter(
+                GenerationJob.target_type == "video",
+                GenerationJob.target_id == shot.id,
+            )
+            .order_by(GenerationJob.created_at.desc())
+            .first()
+        )
         videos = db.query(ShotVideo).filter(ShotVideo.shot_id == shot.id).order_by(ShotVideo.created_at.desc()).all()
         voice = voice_status(db, shot)
         result.append({
@@ -249,6 +265,7 @@ def episode_videos(db: Session, episode_id: str) -> dict:
             "dialogue": shot.dialogue,
             "selected_image": {"asset_id": selected.asset_id, "id": selected.id} if selected else None,
             "active_job": _job_out(active) if active else None,
+            "last_job": _job_out(last) if last else None,
             "videos": [_video_out(db, video) for video in videos],
             # 「先配音后生视频」：逐镜标注配音状态与视频建议时长
             "voice_status": voice["status"],
@@ -259,6 +276,12 @@ def episode_videos(db: Session, episode_id: str) -> dict:
             "suggested_duration": (
                 round(voice["voice_duration"] + VOICE_TAIL_PADDING, 3)
                 if voice["voice_duration"] else None
+            ),
+            # 与配音工作台（voice_generation_service.shot_timing）复用同一套取整
+            # 实现：「建议镜头时长」就是同步按钮真正写回 Shot.duration 的整数。
+            # 两个面板若各算一份，作者会按两个不同数字改剧本。
+            "suggested_shot_duration": _suggest_shot_duration(
+                _suggest_duration(voice["voice_duration"])
             ),
         })
     return {"episode_id": episode_id, "title": episode.title, "shots": result}
