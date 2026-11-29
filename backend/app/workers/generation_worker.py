@@ -12,6 +12,12 @@ _provider = ComfyUIProvider()
 #: 因此队列空闲时也不能因为「有配音任务」而去拉起 / 关闭 ComfyUI 进程。
 _VOICE_TARGET_TYPE = "voice"
 
+#: 整集导出任务只调用本地 ffmpeg，同样与 ComfyUI 无关。
+_EXPORT_TARGET_TYPE = "export"
+
+#: 不需要 ComfyUI 进程/显存的本地任务类型（配音与整集导出）。
+_LOCAL_ONLY_TARGET_TYPES = (_VOICE_TARGET_TYPE, _EXPORT_TARGET_TYPE)
+
 
 def enqueue(job_id: str) -> None:
     if _queue is not None and _loop_owner is not None and not _loop_owner.is_closed():
@@ -23,7 +29,11 @@ async def available_models() -> dict:
 
 
 def _has_active_jobs() -> bool:
-    """是否存在尚未完成的「需要 ComfyUI」的任务（配音任务不算）。"""
+    """是否存在尚未完成的「需要 ComfyUI」的任务。
+
+    配音（Edge-TTS）与整集导出（本地 ffmpeg）都不占用显存，所以既不能让它们
+    阻止 ComfyUI 关闭，也不能因为它们在队列里就继续占着 ComfyUI 进程。
+    """
     from app.database.connection import SessionLocal
     from app.database.models import GenerationJob
 
@@ -34,6 +44,7 @@ def _has_active_jobs() -> bool:
             .filter(
                 GenerationJob.status.in_(["pending", "running"]),
                 GenerationJob.target_type != _VOICE_TARGET_TYPE,
+                GenerationJob.target_type != _EXPORT_TARGET_TYPE,
             )
             .first()
             is not None
@@ -75,6 +86,12 @@ async def _loop() -> None:
                 from app.services import voice_generation_service
 
                 await voice_generation_service.run_job(job_id)
+            elif target_type == _EXPORT_TARGET_TYPE:
+                # 整集合成是同步阻塞的 ffmpeg 子进程流。放进线程执行，
+                # 否则会卡住整个事件循环（HTTP 请求与其它任务全部停摆）。
+                from app.services import episode_export_service
+
+                await asyncio.to_thread(episode_export_service.run_job, job_id)
             elif target_type == "video":
                 await video_generation_service.run_job(job_id, _provider)
             else:

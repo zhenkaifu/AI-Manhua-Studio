@@ -8,9 +8,11 @@
 
 因此约定：
     * ``app/services/``、``app/api/`` **必须**通过 :func:`data_dir` /
-      :func:`projects_dir` / :func:`temp_dir` 取值，不要 ``import DATA_DIR``；
+      :func:`projects_dir` / :func:`temp_dir` / :func:`deliverables_dir` 取值，
+      不要 ``import DATA_DIR``；
     * ``DATA_DIR`` 等常量仍然保留，语义是「生产默认值」，仅供日志/兼容使用；
-    * 测试用 :func:`use_data_dir` 把媒体根目录指向 ``tmp_path``。
+    * 测试用 :func:`use_data_dir` / :func:`use_deliverables_dir` 把媒体根目录与
+      成片交付目录分别指向 ``tmp_path``。
 """
 
 from contextlib import contextmanager
@@ -26,8 +28,15 @@ DATABASE_DIR = DATA_DIR / "database"
 PROJECTS_DIR = DATA_DIR / "projects"
 TEMP_DIR = DATA_DIR / "temp"
 
+#: 成片交付目录（整集 MP4 / SRT / 合成清单）。
+#: 与 ``data/`` 分开：交付物是「最终产物」，而不是可随时重新生成的中间素材。
+DELIVERABLES_DIR = PROJECT_ROOT / "deliverables"
+
 #: 当前生效的媒体根目录。默认等于生产目录，测试会替换成临时目录。
 _data_root: Path = DATA_DIR
+
+#: 当前生效的交付根目录。默认等于生产目录，测试会替换成临时目录。
+_deliverables_root: Path = DELIVERABLES_DIR
 
 
 def ensure_dirs(root: Path) -> None:
@@ -37,6 +46,7 @@ def ensure_dirs(root: Path) -> None:
 
 
 ensure_dirs(_data_root)
+_deliverables_root.mkdir(parents=True, exist_ok=True)
 
 
 def data_dir() -> Path:
@@ -50,8 +60,18 @@ def projects_dir() -> Path:
 
 
 def temp_dir() -> Path:
-    """临时文件目录（参考图暂存、合成中间产物）。"""
+    """临时文件目录（参考图暂存、整集合成的中间片段）。"""
     return _data_root / "temp"
+
+
+def deliverables_dir() -> Path:
+    """当前生效的成片交付根目录（生产为 ``<项目根>/deliverables``）。
+
+    与 :func:`data_dir` 一样必须是函数而不是被 import 的常量：测试用
+    :func:`use_deliverables_dir` 把它指向 ``tmp_path``，避免整集导出的验收
+    测试把真实成片写进作者的 ``deliverables/``。
+    """
+    return _deliverables_root
 
 
 def set_data_dir(path: Path | str) -> Path:
@@ -63,6 +83,15 @@ def set_data_dir(path: Path | str) -> Path:
     root = Path(path).expanduser().resolve()
     ensure_dirs(root)
     _data_root = root
+    return root
+
+
+def set_deliverables_dir(path: Path | str) -> Path:
+    """切换成片交付根目录并确保存在，返回切换后的绝对路径。"""
+    global _deliverables_root
+    root = Path(path).expanduser().resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    _deliverables_root = root
     return root
 
 
@@ -82,16 +111,32 @@ def use_data_dir(path: Path | str) -> Iterator[Path]:
         _data_root = previous
 
 
+@contextmanager
+def use_deliverables_dir(path: Path | str) -> Iterator[Path]:
+    """在 ``with`` 作用域内把成片交付根目录指向 ``path``，退出后原样还原。"""
+    global _deliverables_root
+    previous = _deliverables_root
+    root = set_deliverables_dir(path)
+    try:
+        yield root
+    finally:
+        _deliverables_root = previous
+
+
 __all__ = [
     "DATA_DIR",
     "DATABASE_DIR",
+    "DELIVERABLES_DIR",
     "PROJECTS_DIR",
     "PROJECT_ROOT",
     "TEMP_DIR",
     "data_dir",
+    "deliverables_dir",
     "ensure_dirs",
     "projects_dir",
     "set_data_dir",
+    "set_deliverables_dir",
     "temp_dir",
     "use_data_dir",
+    "use_deliverables_dir",
 ]

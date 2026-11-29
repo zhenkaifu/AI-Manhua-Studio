@@ -1,0 +1,1157 @@
+"""整集合成与导出服务层（本地 FFmpeg）。
+
+职责边界（AGENTS.md §2.2）：
+    * 本模块负责**业务编排**：按 ``shot_index`` 顺序把「定稿视频 > 定稿图片」
+      与选定配音、字幕、背景音乐合成整集 MP4，落盘到 ``deliverables/``，
+      并把客观事实写入 ``EpisodeExport``（版本只增不改）；
+    * 所有 ffmpeg 子进程细节（滤镜串、进度解析、取消、中文错误）在
+      ``app/providers/ffmpeg_provider.py``，本模块不直接拼 ffmpeg 参数之外的协议；
+    * 合成是长时间任务，**绝不阻塞 HTTP 线程**：``create_job`` 只冻结参数快照
+      并创建 ``GenerationJob``（``target_type="export"``），真正的合成由
+      ``generation_worker`` 在独立线程里执行（``asyncio.to_thread``）。
+
+数据安全（只增不改）：
+    * 只**读取** ``ShotVideo`` / ``ShotVoice`` / ``ShotImage``，不修改、不删除、
+      不覆盖任何历史版本；
+    * 每次导出在 ``deliverables/<episode_id>/v<version>/`` 下生成一个全新目录，
+      旧成片目录保持原样；
+    * 版本号由 ``ux_episode_exports_episode_version`` 唯一索引兜底，
+      并发导出也不会互相覆盖。
+
+素材策略（为什么「视频优先、图片兜底」）：
+    已生成分镜视频的镜头用真实动态；还没有视频的镜头用定稿图片定格，
+    时长严格等于剧本 ``Shot.duration``。这是**可解释的降级**，会写进
+    导出的 ``notes`` 与逐镜头清单，不会悄悄换成别的素材。
+"""
+
+from __future__ import annotations
+
+import json
+import shutil
+import time
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+
+from fastapi import HTTPException
+from sqlalchemy import func
+from sqlalchemy.exc import IntegrityError, OperationalError
+from sqlalchemy.orm import Session
+
+from app.core.config import settings
+from app.core.paths import data_dir, deliverables_dir, temp_dir
+from app.database.models import (
+    Asset,
+    Episode,
+    EpisodeExport,
+    GenerationJob,
+    Shot,
+    ShotImage,
+    ShotVideo,
+    ShotVoice,
+)
+from app.providers import ffmpeg_provider as ff
+
+#: 整集导出在 ``GenerationJob`` 里的目标类型标记。
+TARGET_TYPE = "export"
+
+#: 任务 ``provider`` 字段取值：本地 ffmpeg，不涉及任何云端服务。
+PROVIDER_NAME = "ffmpeg"
+
+#: 字幕处理方式：烧录进画面 / 软字幕封装 / 不处理。
+SUBTITLE_MODES = ("burned", "soft", "off")
+
+#: 单镜头片段的最短时长（秒）。剧本写 0 或负数时兜底，避免 0 帧片段。
+MIN_SEGMENT_SECONDS = 0.5
+
+#: 配音结束后留给观众的反应时间（秒）：镜头时长会被拉长到「配音 + 该值」，
+#: 保证台词不被截断（剧本时长通常按朗读节奏估，实际配音可能更长）。
+VOICE_TAIL_PADDING = 0.35
+
+#: 拼接与封装阶段占总进度的权重（其余按各镜头时长加权）。
+CONCAT_WEIGHT = 0.05
+
+#: 版本号冲突时的重试次数（唯一索引兜底并发导出）。
+VERSION_RETRY = 5
+
+
+# ------------------------------------------------------------------ 素材解析
+
+
+def _asset_path(asset: Asset | None) -> Path | None:
+    """把 Asset 的相对路径解析成真实文件；不存在返回 ``None``（绝不猜测）。"""
+    if asset is None or not asset.file_path:
+        return None
+    path = (data_dir() / asset.file_path).resolve()
+    return path if path.is_file() else None
+
+
+def _selected_image(db: Session, shot_id: str) -> ShotImage | None:
+    """该分镜**人工选定**的定稿图片（``is_selected``），没有则为 ``None``。"""
+    return (
+        db.query(ShotImage)
+        .filter(ShotImage.shot_id == shot_id, ShotImage.is_selected.is_(True))
+        .first()
+    )
+
+
+def _latest_video(db: Session, shot_id: str) -> tuple[ShotVideo | None, Path | None]:
+    """该分镜**最新且文件仍在**的分镜视频。
+
+    ``ShotVideo`` 没有「选定」字段，规范是「只增不改保留版本历史」，
+    因此这里只读最新一条，绝不修改或删除历史视频；文件缺失时回溯更早版本。
+    """
+    videos = (
+        db.query(ShotVideo)
+        .filter(ShotVideo.shot_id == shot_id)
+        .order_by(ShotVideo.created_at.desc(), ShotVideo.id.desc())
+        .all()
+    )
+    for video in videos:
+        path = _asset_path(db.get(Asset, video.asset_id))
+        if path is not None:
+            return video, path
+    return None, None
+
+
+def _selected_voice(db: Session, shot_id: str) -> tuple[ShotVoice | None, Path | None, bool]:
+    """该分镜的配音：优先人工选定版本，否则退到最新版本并标记 ``fell_back``。
+
+    返回 ``(voice, 文件路径, 是否回退)``。回退时调用方必须写进 ``notes``，
+    让用户知道「这一镜用的不是选定的那一版」，而不是静默替换。
+    """
+    voice = (
+        db.query(ShotVoice)
+        .filter(ShotVoice.shot_id == shot_id, ShotVoice.is_selected.is_(True))
+        .first()
+    )
+    fell_back = False
+    if voice is None:
+        voice = (
+            db.query(ShotVoice)
+            .filter(ShotVoice.shot_id == shot_id)
+            .order_by(ShotVoice.created_at.desc(), ShotVoice.id.desc())
+            .first()
+        )
+        fell_back = voice is not None
+    if voice is None:
+        return None, None, False
+    path = _asset_path(db.get(Asset, voice.asset_id))
+    if path is None:
+        return voice, None, fell_back
+    return voice, path, fell_back
+
+
+def _speaker_line(dialogue: str | None) -> str:
+    """字幕文本：保留「说话人：台词」的完整信息，不做任何截断。"""
+    text = (dialogue or "").strip()
+    if not text:
+        return ""
+    try:
+        from app.services.voice_generation_service import split_speaker
+
+        speaker, line = split_speaker(text)
+    except Exception:  # pragma: no cover - 台词解析失败时退回原文
+        return text
+    if speaker and line:
+        return f"{speaker}：{line}"
+    return text
+
+
+# ------------------------------------------------------------------ 计划构建
+
+
+def build_manifest(db: Session, episode: Episode, *, prefer_video: bool = True) -> dict:
+    """按 ``shot_index`` 顺序构建整集合成清单（纯读，不写库）。
+
+    返回结构::
+
+        {
+          "shots": [ {shot_id, shot_index, source_kind, asset_id, rel_path,
+                      segment_duration, planned_duration, voice_..., dialogue} ],
+          "notes": ["镜头 2 无定稿视频，使用定稿图片定格 3.0 秒", ...],
+          "missing": [ {shot_id, shot_index, reason} ],
+          "total_duration": 12.5,
+          "video_count": 3, "image_count": 2, "voice_count": 4,
+        }
+
+    ``missing`` 非空表示这集**还不能导出**——调用方据此给出可操作中文错误。
+    """
+    shots = (
+        db.query(Shot)
+        .filter(Shot.episode_id == episode.id)
+        .order_by(Shot.shot_index, Shot.id)
+        .all()
+    )
+    plan: list[dict] = []
+    notes: list[str] = []
+    missing: list[dict] = []
+    video_count = image_count = voice_count = 0
+
+    for shot in shots:
+        planned = max(MIN_SEGMENT_SECONDS, float(shot.duration or 0))
+        video, video_path = _latest_video(db, shot.id) if prefer_video else (None, None)
+        image, image_path = None, None
+        if video_path is None:
+            image = _selected_image(db, shot.id)
+            image_path = _asset_path(db.get(Asset, image.asset_id)) if image else None
+
+        if video_path is not None:
+            source_kind, asset_id, rel_path, video_id = (
+                "video", video.asset_id, video_path, video.id,
+            )
+            video_count += 1
+        elif image_path is not None:
+            source_kind, asset_id, rel_path, video_id = (
+                "image", image.asset_id, image_path, None,
+            )
+            image_count += 1
+            notes.append(
+                f"镜头 {shot.shot_index} 还没有分镜视频，使用定稿图片定格 "
+                f"{planned:.1f} 秒（生成视频后重新导出即可用上动态）"
+            )
+        else:
+            missing.append(
+                {
+                    "shot_id": shot.id,
+                    "shot_index": shot.shot_index,
+                    "reason": "既没有分镜视频，也没有选定的定稿图片",
+                }
+            )
+            continue
+
+        voice, voice_path, fell_back = _selected_voice(db, shot.id)
+        voice_duration = float(voice.duration) if (voice and voice.duration) else None
+        segment = planned
+        if voice_path is not None:
+            voice_count += 1
+            if voice_duration and voice_duration + VOICE_TAIL_PADDING > planned:
+                # 台词比剧本给的时间长：拉长镜头而不是截断人声（不丢作者原文）。
+                segment = round(voice_duration + VOICE_TAIL_PADDING, 3)
+                notes.append(
+                    f"镜头 {shot.shot_index} 配音时长 {voice_duration:.1f} 秒超过剧本 "
+                    f"{planned:.1f} 秒，镜头已拉长到 {segment:.1f} 秒以避免截断台词"
+                )
+            if fell_back:
+                notes.append(
+                    f"镜头 {shot.shot_index} 未选定配音版本，已使用最新版本 "
+                    f"v{voice.version}"
+                )
+        else:
+            notes.append(f"镜头 {shot.shot_index} 没有可用配音，该镜头为静音")
+
+        plan.append(
+            {
+                "shot_id": shot.id,
+                "shot_index": shot.shot_index,
+                "scene": shot.scene,
+                "action": shot.action,
+                "dialogue": shot.dialogue,
+                "subtitle": _speaker_line(shot.dialogue),
+                "source_kind": source_kind,
+                "asset_id": asset_id,
+                "rel_path": str(rel_path.relative_to(data_dir())),
+                "shot_video_id": video_id,
+                "planned_duration": round(planned, 3),
+                "segment_duration": round(max(MIN_SEGMENT_SECONDS, segment), 3),
+                "voice_id": voice.id if voice else None,
+                "voice_version": voice.version if voice else None,
+                "voice_duration": voice_duration,
+                "voice_rel_path": (
+                    str(voice_path.relative_to(data_dir())) if voice_path else None
+                ),
+            }
+        )
+
+    return {
+        "shots": plan,
+        "notes": notes,
+        "missing": missing,
+        "total_duration": round(sum(item["segment_duration"] for item in plan), 3),
+        "video_count": video_count,
+        "image_count": image_count,
+        "voice_count": voice_count,
+    }
+
+
+def preflight(db: Session, episode_id: str, *, prefer_video: bool = True) -> dict:
+    """导出前体检：告诉前端「能不能导出、缺什么、预计多长」，不创建任务。"""
+    episode = db.get(Episode, episode_id)
+    if not episode:
+        raise HTTPException(status_code=404, detail="剧集不存在")
+    manifest = build_manifest(db, episode, prefer_video=prefer_video)
+    available = _ffmpeg_status()
+    return {
+        "episode_id": episode.id,
+        "episode_title": episode.title,
+        "ready": not manifest["missing"] and available["available"],
+        "total_duration": manifest["total_duration"],
+        "shot_count": len(manifest["shots"]),
+        "video_count": manifest["video_count"],
+        "image_count": manifest["image_count"],
+        "voice_count": manifest["voice_count"],
+        "missing": manifest["missing"],
+        "notes": manifest["notes"],
+        "ffmpeg": available,
+        "settings": {
+            "width": settings.ffmpeg_width,
+            "height": settings.ffmpeg_height,
+            "fps": settings.ffmpeg_fps,
+            "subtitle_font_found": bool(ff.resolve_subtitle_font()),
+        },
+    }
+
+
+def _ffmpeg_status() -> dict:
+    """FFmpeg / ffprobe 可用性（界面据此提前提示安装，而不是等到任务失败）。"""
+    try:
+        info = ff.ensure_available()
+        return {"available": True, "ffmpeg": info["ffmpeg"], "ffprobe": info["ffprobe"],
+                "version": info["version"], "detail": None}
+    except ff.FFmpegError as exc:
+        return {"available": False, "ffmpeg": None, "ffprobe": None,
+                "version": None, "detail": str(exc)}
+
+
+# ------------------------------------------------------------------ 创建任务
+
+
+def _snapshot(manifest: dict, options: dict) -> str:
+    """冻结本次导出的全部参数与逐镜头素材，排队期间改动素材不会让任务漂移。"""
+    return json.dumps({**options, "shots": manifest["shots"]}, ensure_ascii=False)
+
+
+def _job_config(job: GenerationJob) -> dict:
+    """读取并校验任务冻结的快照；损坏时给出可操作的中文错误。"""
+    try:
+        config = json.loads(job.reference_override or "{}")
+    except json.JSONDecodeError as exc:
+        raise RuntimeError("导出任务参数快照损坏，请重新创建导出任务") from exc
+    if not isinstance(config, dict) or not config.get("shots"):
+        raise RuntimeError("导出任务参数快照缺少镜头清单，请重新创建导出任务")
+    return config
+
+
+def _active_job(db: Session, episode_id: str) -> GenerationJob | None:
+    return (
+        db.query(GenerationJob)
+        .filter(
+            GenerationJob.target_type == TARGET_TYPE,
+            GenerationJob.target_id == episode_id,
+            GenerationJob.status.in_(["pending", "running"]),
+        )
+        .first()
+    )
+
+
+def create_job(
+    db: Session,
+    episode_id: str,
+    *,
+    width: int | None = None,
+    height: int | None = None,
+    fps: int | None = None,
+    subtitle_mode: str = "burned",
+    bgm_asset_id: str | None = None,
+    bgm_volume: float | None = None,
+    prefer_video: bool = True,
+) -> dict:
+    """创建整集导出任务：体检 → 冻结快照 → 入库 → 交给 worker 异步合成。"""
+    episode = db.get(Episode, episode_id)
+    if not episode:
+        raise HTTPException(status_code=404, detail="剧集不存在")
+
+    mode = (subtitle_mode or "burned").strip().lower()
+    if mode not in SUBTITLE_MODES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"字幕方式无效，可选值：{'、'.join(SUBTITLE_MODES)}",
+        )
+
+    existing = _active_job(db, episode_id)
+    if existing:
+        raise HTTPException(
+            status_code=409,
+            detail=f"该集已有进行中的导出任务（{existing.progress}%："
+                   f"{existing.progress_message or '排队中'}），请等待完成或先停止",
+        )
+
+    status = _ffmpeg_status()
+    if not status["available"]:
+        raise HTTPException(status_code=503, detail=status["detail"])
+
+    manifest = build_manifest(db, episode, prefer_video=prefer_video)
+    if not manifest["shots"]:
+        raise HTTPException(
+            status_code=409,
+            detail="该集还没有任何可分镜的素材，请先完成分镜图或分镜视频",
+        )
+    if manifest["missing"]:
+        detail = "；".join(
+            f"镜头 {item['shot_index']} {item['reason']}" for item in manifest["missing"]
+        )
+        raise HTTPException(
+            status_code=409,
+            detail=f"还有 {len(manifest['missing'])} 个镜头缺少素材，无法导出：{detail}",
+        )
+
+    bgm_path: Path | None = None
+    bgm_asset: Asset | None = None
+    if bgm_asset_id:
+        bgm_asset = db.get(Asset, bgm_asset_id)
+        if not bgm_asset or bgm_asset.project_id != episode.project_id:
+            raise HTTPException(status_code=404, detail="指定的背景音乐素材不存在")
+        bgm_path = _asset_path(bgm_asset)
+        if bgm_path is None:
+            raise HTTPException(status_code=409, detail="指定的背景音乐文件已丢失，请重新上传")
+
+    checked_width = int(width or settings.ffmpeg_width)
+    checked_height = int(height or settings.ffmpeg_height)
+    checked_fps = int(fps or settings.ffmpeg_fps)
+    # 偶数分辨率是 yuv420p 的硬要求，奇数会让 x264 直接失败。
+    checked_width += checked_width % 2
+    checked_height += checked_height % 2
+
+    options = {
+        "width": checked_width,
+        "height": checked_height,
+        "fps": checked_fps,
+        "crf": settings.ffmpeg_crf,
+        "preset": settings.ffmpeg_preset,
+        "audio_bitrate": settings.ffmpeg_audio_bitrate,
+        "subtitle_mode": mode,
+        "bgm_asset_id": bgm_asset.id if bgm_asset else None,
+        "bgm_rel_path": str(bgm_path.relative_to(data_dir())) if bgm_path else None,
+        "bgm_volume": float(
+            settings.ffmpeg_bgm_volume if bgm_volume is None else bgm_volume
+        ),
+        "fade_seconds": settings.ffmpeg_fade_seconds,
+        "prefer_video": bool(prefer_video),
+        "planned_duration": manifest["total_duration"],
+    }
+
+    job = GenerationJob(
+        project_id=episode.project_id,
+        episode_id=episode.id,
+        shot_id=None,
+        target_type=TARGET_TYPE,
+        target_id=episode.id,
+        provider=PROVIDER_NAME,
+        progress_message="等待整集合成",
+        prompt=f"整集导出：{episode.title}（{len(manifest['shots'])} 个镜头）",
+        negative_prompt=None,
+        generation_model="ffmpeg",
+        workflow_name="episode_export",
+        variations=1,
+        seed=0,
+        width=checked_width,
+        height=checked_height,
+        steps=0,
+        upscale=1,
+        reference_override=_snapshot(manifest, options),
+    )
+    db.add(job)
+    db.commit()
+    db.refresh(job)
+
+    from app.workers import generation_worker
+
+    generation_worker.enqueue(job.id)
+    return {
+        **_export_job_out(db, job),
+        "notes": manifest["notes"],
+        "planned_duration": manifest["total_duration"],
+        "shot_count": len(manifest["shots"]),
+    }
+
+
+def cancel_job(db: Session, job_id: str) -> dict:
+    """停止导出：排队直接取消；运行中由 ffmpeg 的取消回调尽快终止子进程。"""
+    job = db.get(GenerationJob, job_id)
+    if not job or job.target_type != TARGET_TYPE:
+        raise HTTPException(status_code=404, detail="导出任务不存在")
+    if job.status not in ("pending", "running"):
+        raise HTTPException(status_code=400, detail="该导出任务已结束，无法取消")
+    job.status = "cancelled"
+    job.progress_message = "已停止整集合成"
+    job.error_message = None
+    job.completed_at = datetime.now(timezone.utc)
+    db.commit()
+    return _export_job_out(db, job)
+
+
+def retry_job(db: Session, job_id: str) -> dict:
+    """失败/取消的导出任务重新排队：冻结参数不变，成片只新增版本。"""
+    job = db.get(GenerationJob, job_id)
+    if not job or job.target_type != TARGET_TYPE:
+        raise HTTPException(status_code=404, detail="导出任务不存在")
+    if job.status not in ("failed", "cancelled"):
+        raise HTTPException(status_code=400, detail="只有失败或已取消的导出任务可以重试")
+    active = _active_job(db, job.target_id or "")
+    if active and active.id != job.id:
+        raise HTTPException(status_code=409, detail="该集已有进行中的导出任务")
+    status = _ffmpeg_status()
+    if not status["available"]:
+        raise HTTPException(status_code=503, detail=status["detail"])
+    job.status = "pending"
+    job.progress = 0
+    job.progress_message = "等待重试整集合成"
+    job.current_variation = 0
+    job.error_message = None
+    job.completed_at = None
+    db.commit()
+    from app.workers import generation_worker
+
+    generation_worker.enqueue(job.id)
+    return _export_job_out(db, job)
+
+
+# ------------------------------------------------------------------ 查询出口
+
+
+def _export_out(db: Session, export: EpisodeExport) -> dict:
+    try:
+        config = json.loads(export.config_json or "{}")
+    except json.JSONDecodeError:
+        config = {}
+    try:
+        manifest = json.loads(export.shot_manifest_json or "[]")
+    except json.JSONDecodeError:
+        manifest = []
+    return {
+        "id": export.id,
+        "project_id": export.project_id,
+        "episode_id": export.episode_id,
+        "generation_job_id": export.generation_job_id,
+        "version": export.version,
+        "file_path": export.file_path,
+        "subtitle_path": export.subtitle_path,
+        "mime_type": export.mime_type,
+        "file_size": export.file_size,
+        "duration": export.duration,
+        "width": export.width,
+        "height": export.height,
+        "fps": export.fps,
+        "subtitle_mode": export.subtitle_mode,
+        "notes": export.notes,
+        "config": config,
+        "shot_manifest": manifest,
+        "created_at": export.created_at,
+        "file_url": f"{settings.api_prefix}/episode-exports/{export.id}/file",
+        "subtitle_url": (
+            f"{settings.api_prefix}/episode-exports/{export.id}/subtitle"
+            if export.subtitle_path else None
+        ),
+    }
+
+
+def _export_job_out(db: Session, job: GenerationJob) -> dict:
+    """导出任务的对外字段。**不使用** ``image_generation_service._job_out``：
+    导出任务没有 ``shot_id``，那个函数会去查 ``Shot(None)`` 并产生告警。
+    """
+    export = (
+        db.query(EpisodeExport)
+        .filter(EpisodeExport.generation_job_id == job.id)
+        .order_by(EpisodeExport.version.desc())
+        .first()
+    )
+    return {
+        "id": job.id,
+        "project_id": job.project_id,
+        "episode_id": job.episode_id,
+        "target_type": job.target_type,
+        "target_id": job.target_id,
+        "provider": job.provider,
+        "status": job.status,
+        "progress": max(0, min(100, job.progress or 0)),
+        "progress_message": job.progress_message,
+        "workflow_name": job.workflow_name,
+        "width": job.width,
+        "height": job.height,
+        "attempts": job.attempts,
+        "error_message": job.error_message,
+        "prompt": job.prompt,
+        "created_at": job.created_at,
+        "completed_at": job.completed_at,
+        "export_id": export.id if export else None,
+        "export_version": export.version if export else None,
+    }
+
+
+def list_exports(db: Session, episode_id: str) -> dict:
+    """该集全部导出版本（新版本在前）+ 最近一次任务状态。"""
+    episode = db.get(Episode, episode_id)
+    if not episode:
+        raise HTTPException(status_code=404, detail="剧集不存在")
+    exports = (
+        db.query(EpisodeExport)
+        .filter(EpisodeExport.episode_id == episode_id)
+        .order_by(EpisodeExport.version.desc(), EpisodeExport.created_at.desc())
+        .all()
+    )
+    active = _active_job(db, episode_id)
+    latest_job = (
+        db.query(GenerationJob)
+        .filter(
+            GenerationJob.target_type == TARGET_TYPE,
+            GenerationJob.target_id == episode_id,
+        )
+        .order_by(GenerationJob.created_at.desc())
+        .first()
+    )
+    return {
+        "episode_id": episode.id,
+        "episode_title": episode.title,
+        "active_job": _export_job_out(db, active) if active else None,
+        "latest_job": _export_job_out(db, latest_job) if latest_job else None,
+        "export_count": len(exports),
+        "latest_version": exports[0].version if exports else None,
+        "exports": [_export_out(db, export) for export in exports],
+    }
+
+
+def get_export(db: Session, export_id: str) -> EpisodeExport:
+    export = db.get(EpisodeExport, export_id)
+    if not export:
+        raise HTTPException(status_code=404, detail="导出记录不存在")
+    return export
+
+
+def get_export_out(db: Session, export_id: str) -> dict:
+    return _export_out(db, get_export(db, export_id))
+
+
+def get_job(db: Session, job_id: str) -> GenerationJob:
+    job = db.get(GenerationJob, job_id)
+    if not job or job.target_type != TARGET_TYPE:
+        raise HTTPException(status_code=404, detail="导出任务不存在")
+    return job
+
+
+def get_job_out(db: Session, job_id: str) -> dict:
+    return _export_job_out(db, get_job(db, job_id))
+
+
+def _deliverable_file(relative: str | None) -> Path:
+    """把库里的相对路径还原成 ``deliverables/`` 下的真实文件（防目录穿越）。"""
+    if not relative:
+        raise HTTPException(status_code=404, detail="该导出记录没有对应的文件")
+    root = deliverables_dir().resolve()
+    path = (root / relative).resolve()
+    if root != path and root not in path.parents:
+        raise HTTPException(status_code=400, detail="导出文件路径无效")
+    if not path.is_file():
+        raise HTTPException(
+            status_code=404,
+            detail="成片文件已不存在（可能被手动移动或删除），请重新导出",
+        )
+    return path
+
+
+def get_export_file(db: Session, export_id: str) -> tuple[Path, str]:
+    export = get_export(db, export_id)
+    return _deliverable_file(export.file_path), export.mime_type or "video/mp4"
+
+
+def get_export_subtitle(db: Session, export_id: str) -> Path:
+    export = get_export(db, export_id)
+    return _deliverable_file(export.subtitle_path)
+
+
+# ------------------------------------------------------------- Worker 执行入口
+
+
+def _is_cancelled(db: Session, job_id: str) -> bool:
+    """协作式取消：每次进度回调都重新读库，用户点「停止」后立刻生效。"""
+    db.expire_all()
+    current = db.get(GenerationJob, job_id)
+    return current is None or current.status == "cancelled"
+
+
+def _update_progress(
+    db: Session, job_id: str, percent: float, message: str
+) -> None:
+    """写入真实进度（由 ffmpeg 输出驱动），并保持单调不回退。"""
+    db.expire_all()
+    current = db.get(GenerationJob, job_id)
+    if current is None or current.status == "cancelled":
+        return
+    current.progress = max(
+        current.progress or 0, min(100, max(0, int(round(percent))))
+    )
+    current.progress_message = str(message)[:255]
+    db.commit()
+
+
+def _segment_args(
+    spec: dict, config: dict, workdir: Path, index: int, *, font: str | None,
+    burned: bool, last: bool,
+) -> tuple[list[str], str, str]:
+    """拼一个镜头片段的全部 ffmpeg 输入与滤镜图。
+
+    返回 ``(args, 视频标签, 音频标签)``；``args`` 不含可执行文件与输出。
+    """
+    width = int(config["width"])
+    height = int(config["height"])
+    fps = int(config["fps"])
+    duration = float(spec["segment_duration"])
+    fade = float(config.get("fade_seconds") or 0.0)
+    fade_in = fade if index == 0 else 0.0
+    fade_out = fade if last else 0.0
+
+    source = (data_dir() / spec["rel_path"]).resolve()
+    if not source.is_file():
+        raise RuntimeError(
+            f"镜头 {spec['shot_index']} 的素材文件已丢失（{spec['rel_path']}），请重新导出"
+        )
+
+    args: list[str] = []
+    inputs = 0
+
+    if spec["source_kind"] == "video":
+        args += ["-i", str(source)]
+        chain = ff.fit_video_filter(width, height, fps, duration, fade_in)
+    else:
+        args += ["-loop", "1", "-framerate", str(fps), "-t", f"{duration:.3f}",
+                 "-i", str(source)]
+        chain = ff.loop_image_filter(width, height, fps, duration, fade_in)
+    video_index = inputs
+    inputs += 1
+
+    if fade_out > 0:
+        chain += (
+            f",fade=t=out:st={max(0.0, duration - fade_out):.3f}:d={fade_out:.3f}"
+        )
+
+    # 静音底轨：保证每个片段都有完整时长的音轨，成片不会出现「音轨断档」。
+    args += ["-f", "lavfi", "-t", f"{duration:.3f}", "-i",
+             "anullsrc=channel_layout=stereo:sample_rate=44100"]
+    silent_index = inputs
+    inputs += 1
+
+    voice_index = None
+    if spec.get("voice_rel_path"):
+        voice_path = (data_dir() / spec["voice_rel_path"]).resolve()
+        if voice_path.is_file():
+            args += ["-i", str(voice_path)]
+            voice_index = inputs
+            inputs += 1
+
+    bgm_index = None
+    if config.get("bgm_rel_path"):
+        bgm_path = (data_dir() / config["bgm_rel_path"]).resolve()
+        if bgm_path.is_file():
+            # -stream_loop -1：BGM 比整集短时循环播放，不会中途静音。
+            args += ["-stream_loop", "-1", "-i", str(bgm_path)]
+            bgm_index = inputs
+            inputs += 1
+
+    subtitle_index = None
+    if burned and spec.get("subtitle") and font:
+        png = ff.render_subtitle_png(
+            spec["subtitle"], width, height,
+            workdir / f"sub_{index:03d}.png", font,
+        )
+        args += ["-loop", "1", "-framerate", str(fps), "-t", f"{duration:.3f}",
+                 "-i", str(png)]
+        subtitle_index = inputs
+        inputs += 1
+
+    graph, video_label, audio_label = ff.segment_filtergraph(
+        chain, duration,
+        video_input=video_index,
+        silent_input=silent_index,
+        voice_input=voice_index,
+        bgm_input=bgm_index,
+        subtitle_input=subtitle_index,
+        bgm_volume=float(config.get("bgm_volume") or 0.18),
+    )
+    args += ["-filter_complex", graph, "-map", f"[{video_label}]",
+             "-map", f"[{audio_label}]"]
+    return args, video_label, audio_label
+
+
+def _segment_weights(specs: list[dict]) -> list[float]:
+    """整集进度权重 = 每镜**真实片段时长（秒）**；单一真值来源，避免口径漂移。"""
+    return [max(0.0, float(item["segment_duration"])) for item in specs]
+
+
+def _segment_progress(weights: list[float], index: int, percent: float) -> float:
+    """把「第 ``index`` 个镜头已渲染到 ``percent``%」折算成整集真实百分比。
+
+    ``weights`` 是**每个镜头片段的时长（秒）**，因此这里的分子与分母同量纲：
+    ``已渲染秒数 = 前面所有镜头时长之和 + 本镜时长 × 本镜进度``，
+    ``总秒数 = 全部镜头时长之和``。
+
+    为什么不能拿镜头数当分母：单镜时长普遍 > 1 秒，用 ``len(specs)`` 做分母会让
+    前 1~2 个镜头就把渲染区间冲满、被单调钳制在 100%，之后整集编码期间进度假停——
+    正是 AGENTS.md「不得伪造进度」要禁止的行为，也会让取消/重试判断失真。
+
+    返回值限制在 ``[0, 渲染区间上限]``；拼接封装阶段单独占用剩余权重。
+    """
+    durations = [max(0.0, float(item)) for item in weights]
+    span = (1.0 - CONCAT_WEIGHT) * 100.0
+    clamped = max(0.0, min(100.0, float(percent))) / 100.0
+
+    if not durations:  # 空清单（正常流程不会发生）：不臆造进度
+        return 0.0
+    if index < 0 or index >= len(durations):
+        return 0.0
+
+    total = sum(durations)
+    if total <= 1e-9:
+        # 兜底：全部镜头时长为 0（剧本未填时长）时，按镜头数均分仍是真实推进比例。
+        return max(0.0, min(span, (index + clamped) / len(durations) * span))
+
+    done = sum(durations[:index])
+    rendered = durations[index] * clamped
+    return max(0.0, min(span, (done + rendered) / total * span))
+
+
+def _render_segment(
+    db: Session, job: GenerationJob, spec: dict, config: dict, workdir: Path,
+    index: int, *, font: str | None, burned: bool, last: bool,
+) -> Path:
+    """渲染单个镜头片段，并把真实 ffmpeg 进度折算进整集进度。"""
+    output = workdir / f"seg_{index:03d}.mp4"
+    duration = float(spec["segment_duration"])
+    args, _, _ = _segment_args(
+        spec, config, workdir, index, font=font, burned=burned, last=last
+    )
+    args += [
+        "-c:v", "libx264", "-preset", str(config["preset"]),
+        "-crf", str(config["crf"]), "-pix_fmt", "yuv420p",
+        "-r", str(int(config["fps"])),
+        "-c:a", "aac", "-b:a", str(config["audio_bitrate"]),
+        "-ar", "44100", "-ac", "2",
+        "-movflags", "+faststart",
+        str(output),
+    ]
+
+    weights = _segment_weights(config["shots"])
+
+    def on_progress(percent: int) -> None:
+        _update_progress(
+            db, job.id, _segment_progress(weights, index, percent),
+            f"正在合成第 {index + 1}/{len(config['shots'])} 个镜头（{percent}%）",
+        )
+
+    ff.run(
+        args,
+        duration=duration,
+        timeout=settings.ffmpeg_shot_timeout_seconds,
+        on_progress=on_progress,
+        is_cancelled=lambda: _is_cancelled(db, job.id),
+        cwd=workdir,
+    )
+    if not output.is_file():
+        raise RuntimeError(f"镜头 {spec['shot_index']} 合成后未生成片段文件")
+    return output
+
+
+def _subtitles(specs: list[dict]) -> list[dict]:
+    """按累计时长生成 SRT 字幕条目；空台词跳过，不占时间轴。"""
+    cues: list[dict] = []
+    offset = 0.0
+    for spec in specs:
+        duration = float(spec["segment_duration"])
+        text = (spec.get("subtitle") or "").strip()
+        if text:
+            cues.append(
+                {
+                    "start": offset + 0.05,
+                    "end": offset + max(0.6, duration - 0.05),
+                    "text": text,
+                }
+            )
+        offset += duration
+    return cues
+
+
+def _concat_segments(
+    db: Session, job: GenerationJob, segments: list[Path], workdir: Path,
+    total: float,
+) -> Path:
+    """把统一编码参数的片段 ``-c copy`` 拼成整集（不二次编码，速度快且无代际损失）。"""
+    list_file = workdir / "concat.txt"
+    list_file.write_text(ff.concat_list_content(segments), encoding="utf-8")
+    output = workdir / "episode.mp4"
+    ff.run(
+        ["-f", "concat", "-safe", "0", "-i", str(list_file),
+         "-c", "copy", "-movflags", "+faststart", str(output)],
+        duration=total,
+        timeout=settings.ffmpeg_export_timeout_seconds,
+        on_progress=lambda percent: _update_progress(
+            db, job.id, (1.0 - CONCAT_WEIGHT) * 100.0 + CONCAT_WEIGHT * percent,
+            f"正在拼接整集成片（{percent}%）",
+        ),
+        is_cancelled=lambda: _is_cancelled(db, job.id),
+        cwd=workdir,
+    )
+    if not output.is_file():
+        raise RuntimeError("拼接后未生成整集成片文件")
+    return output
+
+
+def _mux_soft_subtitles(
+    db: Session, job: GenerationJob, video: Path, srt: Path, workdir: Path,
+    total: float,
+) -> Path:
+    """把外挂 SRT 以 ``mov_text`` 封装进 MP4（软字幕，播放器可开关）。
+
+    失败时**不**让整集导出失败：字幕是附加信息，成片本身已经可用，
+    调用方会记一条 ``notes`` 说明「软字幕封装失败，请使用外挂 .srt」。
+    """
+    output = workdir / "episode_soft.mp4"
+    ff.run(
+        ["-i", str(video), "-i", str(srt),
+         "-map", "0:v", "-map", "0:a", "-map", "1:0",
+         "-c", "copy", "-c:s", "mov_text",
+         "-metadata:s:s:0", "language=chi",
+         "-movflags", "+faststart", str(output)],
+        duration=total,
+        timeout=settings.ffmpeg_export_timeout_seconds,
+        is_cancelled=lambda: _is_cancelled(db, job.id),
+        cwd=workdir,
+    )
+    if not output.is_file():
+        raise RuntimeError("软字幕封装未生成成片文件")
+    return output
+
+
+def _next_version(db: Session, episode_id: str, target_dir: Path) -> int:
+    """下一个导出版本号：库内最大值 +1，并跳过已存在的目录（磁盘为真相）。"""
+    current = (
+        db.query(func.max(EpisodeExport.version))
+        .filter(EpisodeExport.episode_id == episode_id)
+        .scalar()
+        or 0
+    )
+    candidate = int(current) + 1
+    while (target_dir.parent / f"v{candidate}").exists():
+        candidate += 1
+    return candidate
+
+
+def _save_export(
+    db: Session, job: GenerationJob, config: dict, manifest: list[dict],
+    video: Path, srt: Path | None, info: ff.MediaInfo, notes: list[str],
+    subtitle_mode: str,
+) -> EpisodeExport:
+    """把成片搬进 ``deliverables/`` 并写入 ``EpisodeExport``（版本只增不改）。
+
+    版本号由唯一索引兜底：并发导出发生冲突时回滚、换下一个版本号重试，
+    绝不覆盖已有成片目录。
+    """
+    root = deliverables_dir()
+    episode_dir = root / job.episode_id
+    for attempt in range(VERSION_RETRY):
+        version = _next_version(db, job.episode_id, episode_dir)
+        target_dir = episode_dir / f"v{version}"
+        target_dir.mkdir(parents=True, exist_ok=True)
+        target_video = target_dir / "episode.mp4"
+        target_srt = target_dir / "episode.srt" if srt is not None else None
+        try:
+            shutil.move(str(video), str(target_video))
+            if srt is not None and target_srt is not None:
+                shutil.move(str(srt), str(target_srt))
+            with db.begin_nested():
+                export = EpisodeExport(
+                    project_id=job.project_id,
+                    episode_id=job.episode_id,
+                    generation_job_id=job.id,
+                    version=version,
+                    file_path=str(target_video.relative_to(root)),
+                    subtitle_path=(
+                        str(target_srt.relative_to(root)) if target_srt else None
+                    ),
+                    mime_type="video/mp4",
+                    file_size=target_video.stat().st_size if target_video.is_file() else None,
+                    duration=info.duration,
+                    width=info.width,
+                    height=info.height,
+                    fps=int(config["fps"]),
+                    subtitle_mode=subtitle_mode,
+                    config_json=json.dumps(config, ensure_ascii=False),
+                    shot_manifest_json=json.dumps(manifest, ensure_ascii=False),
+                    notes="\n".join(notes) if notes else None,
+                )
+                db.add(export)
+                db.flush()
+            db.commit()
+            return export
+        except (IntegrityError, OperationalError):
+            db.rollback()
+            # 版本号撞车：**绝不删除已渲染的成片**（那是几分钟编码的成果）。
+            # 把目录整体改名为下一个可用版本号即可——仍然只增不改，
+            # 也不会因为源文件已被移走而在重试里二次失败。
+            if attempt == VERSION_RETRY - 1:
+                raise RuntimeError(
+                    f"导出版本号分配重试 {VERSION_RETRY} 次仍冲突，"
+                    f"成片已保存在 {target_dir}，请稍后重新导出"
+                ) from None
+            parked = episode_dir / f"v{_next_version(db, job.episode_id, episode_dir)}"
+            shutil.move(str(target_dir), str(parked))
+            time.sleep(0.1 * (attempt + 1))
+    raise RuntimeError("unreachable")
+
+
+def run_job(job_id: str) -> None:
+    """worker 执行入口（同步阻塞；由 worker 放进线程执行，不占用事件循环）。
+
+    流程：校验快照 → 逐镜头合成 → 拼接 → 可选的软字幕封装 → ffprobe 校验
+    → 落盘 ``deliverables/`` + 写 ``EpisodeExport`` → 标记完成。
+    任何异常都会清理临时目录并把任务标成 failed（取消时标记 cancelled）。
+    """
+    from app.database.connection import SessionLocal
+
+    db = SessionLocal()
+    workdir: Path | None = None
+    try:
+        job = db.get(GenerationJob, job_id)
+        if not job or job.target_type != TARGET_TYPE:
+            return
+        # 只接受排队中/运行中的任务：已结束的任务若被重复执行，会在已归档的
+        # 成片之上再叠加一个版本（worker 恢复与重复入队都必须被挡住）。
+        if job.status not in ("pending", "running"):
+            return
+
+        config = _job_config(job)
+        job.status = "running"
+        job.progress = 0
+        job.progress_message = "检查 FFmpeg 与素材完整性"
+        job.error_message = None
+        job.completed_at = None
+        job.attempts += 1
+        db.commit()
+
+        ff.ensure_available()
+        specs: list[dict] = config["shots"]
+        notes: list[str] = []
+        subtitle_mode = str(config.get("subtitle_mode") or "burned")
+        font = ff.resolve_subtitle_font()
+        burned = subtitle_mode == "burned"
+        if burned and not font:
+            # 字体缺失绝不静默丢字幕：改成软字幕并显式告知用户。
+            burned = False
+            subtitle_mode = "soft"
+            notes.append(
+                "未找到可用的中文字体，本次未烧录字幕，已改为输出软字幕，"
+                "并在同目录保留 episode.srt（可用 FFMPEG_SUBTITLE_FONT 指定字体）"
+            )
+
+        weights = _segment_weights(specs)
+        total = sum(weights)
+        workdir = ff.make_workdir(temp_dir(), prefix=f"export_{job.id[-8:]}_")
+
+        segments: list[Path] = []
+        manifest: list[dict] = []
+        for index, spec in enumerate(specs):
+            if _is_cancelled(db, job_id):
+                raise ff.FFmpegCancelled("用户已停止整集合成")
+            segment = _render_segment(
+                db, job, spec, config, workdir, index,
+                font=font, burned=burned, last=(index == len(specs) - 1),
+            )
+            segments.append(segment)
+            manifest.append(
+                {
+                    **spec,
+                    "rendered_segment": segment.name,
+                    "material_used": spec["source_kind"],
+                }
+            )
+            # 与渲染期进度共用同一权重口径（镜头时长），避免「镜头间跳变/停滞」。
+            # percent=100 表示「本镜已完整渲染完」，即恰好到该镜的累计时长占比。
+            _update_progress(
+                db, job_id,
+                _segment_progress(weights, index, 100.0),
+                f"已完成第 {index + 1}/{len(specs)} 个镜头",
+            )
+
+        _update_progress(db, job_id, (1.0 - CONCAT_WEIGHT) * 100.0, "正在拼接整集成片")
+        video = _concat_segments(db, job, segments, workdir, total)
+
+        srt_path: Path | None = None
+        cues = _subtitles(specs)
+        if cues and subtitle_mode != "off":
+            srt_path = workdir / "episode.srt"
+            srt_path.write_text(ff.build_srt(cues), encoding="utf-8")
+
+        if subtitle_mode == "soft" and srt_path is not None:
+            try:
+                video = _mux_soft_subtitles(db, job, video, srt_path, workdir, total)
+            except ff.FFmpegError as exc:
+                notes.append(f"软字幕封装失败，请使用外挂 episode.srt：{exc}")
+
+        _update_progress(db, job_id, 99.0, "正在校验成片时长与画幅")
+        info = ff.probe(video)
+        if info.duration is None or not info.has_video:
+            raise RuntimeError("成片校验失败：ffprobe 未能读到有效视频流")
+        if info.duration + 0.5 < total:
+            raise RuntimeError(
+                f"成片时长异常：期望 {total:.1f} 秒，实际只有 {info.duration:.1f} 秒，"
+                "请检查素材是否损坏后重新导出"
+            )
+
+        export = _save_export(
+            db, job, config, manifest, video, srt_path, info, notes, subtitle_mode
+        )
+
+        db.expire_all()
+        job = db.get(GenerationJob, job_id)
+        if job is None:
+            return
+        if job.status == "cancelled":  # 合成期间被取消：不写入完成状态
+            return
+        job.result_asset_id = None
+        job.status = "completed"
+        job.progress = 100
+        job.progress_message = (
+            f"整集导出完成（v{export.version}，{info.duration:.1f} 秒）"
+        )
+        job.completed_at = datetime.now(timezone.utc)
+        db.commit()
+    except Exception as exc:
+        db.rollback()
+        db.expire_all()
+        job = db.get(GenerationJob, job_id)
+        if job is None:
+            return
+        cancelled = isinstance(exc, ff.FFmpegCancelled) or job.status == "cancelled"
+        if cancelled:
+            job.status = "cancelled"
+            job.progress_message = "已停止整集合成"
+            job.error_message = None
+        else:
+            job.status = "failed"
+            job.progress_message = "整集导出失败"
+            job.error_message = str(exc)[:500]
+        job.completed_at = datetime.now(timezone.utc)
+        db.commit()
+    finally:
+        # 中间片段无论成败都清掉；成片已搬到 deliverables/，不受影响。
+        ff.cleanup_workdir(workdir)
+        db.close()
+
+
+__all__ = [
+    "MIN_SEGMENT_SECONDS",
+    "PROVIDER_NAME",
+    "SUBTITLE_MODES",
+    "TARGET_TYPE",
+    "VOICE_TAIL_PADDING",
+    "build_manifest",
+    "cancel_job",
+    "create_job",
+    "get_export",
+    "get_export_file",
+    "get_export_out",
+    "get_export_subtitle",
+    "get_job",
+    "get_job_out",
+    "list_exports",
+    "preflight",
+    "retry_job",
+    "run_job",
+]

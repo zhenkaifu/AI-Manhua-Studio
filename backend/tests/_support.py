@@ -59,6 +59,7 @@ MIGRATION_CHAIN = (
     "migrate_production_system",
     "migrate_story_first_workflow",
     "migrate_voice_generation",
+    "migrate_episode_export",
 )
 
 

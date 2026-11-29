@@ -30,6 +30,12 @@ def _tts_alias(name: str) -> AliasChoices:
     return AliasChoices(name, f"MANHUA_{name}", name.replace("TTS_", "EDGE_TTS_", 1))
 
 
+def _ffmpeg_alias(name: str) -> AliasChoices:
+    """整集合成配置同时接受 ``FFMPEG_*`` / ``RENDER_*`` 与 ``MANHUA_`` 前缀写法。"""
+    bare = name.replace("FFMPEG_", "RENDER_", 1)
+    return AliasChoices(name, f"MANHUA_{name}", bare, f"MANHUA_{bare}")
+
+
 class Settings(BaseSettings):
     app_name: str = "AI Manhua Studio"
     api_prefix: str = "/api/v1"
@@ -112,6 +118,30 @@ class Settings(BaseSettings):
     tts_proxy: SecretStr = Field(
         default=SecretStr(""), validation_alias=_tts_alias("TTS_PROXY")
     )
+
+    # ------------------------------------------------- 整集合成与导出（FFmpeg）
+    #: 可执行文件路径。留空表示从 PATH 查找；云端容器可指向绝对路径。
+    ffmpeg_bin: str = Field(default="ffmpeg", validation_alias=_ffmpeg_alias("FFMPEG_BIN"))
+    ffprobe_bin: str = Field(default="ffprobe", validation_alias=_ffmpeg_alias("FFMPEG_PROBE_BIN"))
+    #: 成片分辨率与帧率。默认 720p / 30fps：本地可实时预览，云端可再上调。
+    ffmpeg_width: int = Field(default=1280, ge=256, le=3840, validation_alias=_ffmpeg_alias("FFMPEG_WIDTH"))
+    ffmpeg_height: int = Field(default=720, ge=256, le=2160, validation_alias=_ffmpeg_alias("FFMPEG_HEIGHT"))
+    ffmpeg_fps: int = Field(default=30, ge=8, le=60, validation_alias=_ffmpeg_alias("FFMPEG_FPS"))
+    #: x264 质量：数值越小越清晰、体积越大。18 视觉无损，23 体积更小。
+    ffmpeg_crf: int = Field(default=20, ge=0, le=51, validation_alias=_ffmpeg_alias("FFMPEG_CRF"))
+    ffmpeg_preset: str = Field(default="veryfast", validation_alias=_ffmpeg_alias("FFMPEG_PRESET"))
+    ffmpeg_audio_bitrate: str = Field(default="160k", validation_alias=_ffmpeg_alias("FFMPEG_AUDIO_BITRATE"))
+    #: 背景音乐默认音量（0–1）。BGM 永远低于台词，不抢人声。
+    ffmpeg_bgm_volume: float = Field(default=0.18, ge=0.0, le=1.0, validation_alias=_ffmpeg_alias("FFMPEG_BGM_VOLUME"))
+    #: 字幕烧录用字体。留空则按平台常见中文字体顺序探测；全部失败时不烧录字幕，
+    #: 只输出独立的 .srt 文件并显式提示（绝不悄悄丢掉字幕）。
+    ffmpeg_subtitle_font: str = Field(default="", validation_alias=_ffmpeg_alias("FFMPEG_SUBTITLE_FONT"))
+    #: 单个镜头片段的最长合成时间（秒）。超时按失败处理并给出可操作中文错误。
+    ffmpeg_shot_timeout_seconds: int = Field(default=900, ge=30, validation_alias=_ffmpeg_alias("FFMPEG_SHOT_TIMEOUT_SECONDS"))
+    #: 整集成片（拼接 + 混音 + 封装）的最长时间（秒）。
+    ffmpeg_export_timeout_seconds: int = Field(default=3600, ge=60, validation_alias=_ffmpeg_alias("FFMPEG_EXPORT_TIMEOUT_SECONDS"))
+    #: 片头/片尾黑场淡入淡出时长（秒），0 表示不加。
+    ffmpeg_fade_seconds: float = Field(default=0.4, ge=0.0, le=3.0, validation_alias=_ffmpeg_alias("FFMPEG_FADE_SECONDS"))
 
     class Config:
         env_prefix = "MANHUA_"

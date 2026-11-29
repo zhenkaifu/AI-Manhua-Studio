@@ -389,3 +389,52 @@ class ApprovalRecord(Base):
     action: Mapped[str] = mapped_column(String(20), default="approved")
     note: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class EpisodeExport(Base):
+    """一整集成片的导出版本；**只增不改**，重新导出只新增版本。
+
+    一条记录 = 一次成功的整集合成结果。它保存的是客观事实：
+        * 成片文件在 ``deliverables/`` 下的相对路径、大小、实测时长；
+        * 本次合成冻结的参数（分辨率/帧率/BGM/字幕开关/镜头顺序）；
+        * 每个镜头实际用了哪个定稿图或定稿视频（``shot_manifest_json``），
+          以便后续核对「成片里那一镜用的是哪一版素材」；
+        * 对应的 ``GenerationJob``，方便回溯进度、耗时与重试历史。
+
+    历史版本永不覆盖：用户选定/交付的成片不会因为再次导出而消失。
+    """
+
+    __tablename__ = "episode_exports"
+
+    id: Mapped[str] = mapped_column(
+        String(64), primary_key=True, default=lambda: generate_id("export")
+    )
+    project_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("projects.id"), index=True
+    )
+    episode_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("episodes.id"), index=True
+    )
+    generation_job_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("generation_jobs.id"), index=True
+    )
+    #: 每个 Episode 内自增的导出版本号，(episode_id, version) 有唯一索引
+    version: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    #: 相对 ``deliverables/`` 的路径，例如 ``episode_xxx/v1/episode.mp4``
+    file_path: Mapped[str] = mapped_column(String(500))
+    #: 同名 .srt 字幕文件（相对 deliverables/）；未生成字幕时为 None
+    subtitle_path: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    mime_type: Mapped[str] = mapped_column(String(50), default="video/mp4")
+    file_size: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    #: ffprobe 实测时长（秒）；探测失败时为 None，绝不猜测
+    duration: Mapped[float | None] = mapped_column(nullable=True)
+    width: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    height: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    fps: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    subtitle_mode: Mapped[str] = mapped_column(String(20), default="burned")
+    #: 本次合成冻结的参数与逐镜头素材清单（JSON）
+    config_json: Mapped[str] = mapped_column(Text, default="{}")
+    shot_manifest_json: Mapped[str] = mapped_column(Text, default="[]")
+    #: 合成过程中产生、需要用户知道的提示（例如「字幕字体缺失，仅输出 SRT」）
+    notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)

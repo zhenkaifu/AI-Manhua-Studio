@@ -451,3 +451,68 @@ def migrate_voice_generation() -> dict:
     # 保证 ORM 模型与该表定义一致（新增列只在新建库时生效，旧库由上面的 DDL 兼容）
     Base.metadata.create_all(engine, tables=[ShotVoice.__table__])
     return {"table_created": created}
+
+
+# ---------- P2：整集合成与导出（FFmpeg） ----------
+
+def migrate_episode_export() -> dict:
+    """新增 ``episode_exports`` 表与唯一索引，幂等。
+
+    导出遵循「只增不改」：每次整集导出都插入新版本，历史成片与
+    ``shot_videos`` 记录不会被覆盖或删除。旧库升级只建表，不改任何既有记录。
+    """
+    from app.database.connection import Base
+    from app.database.models import EpisodeExport
+
+    created = False
+    with engine.begin() as conn:
+        existing = {
+            r[0]
+            for r in conn.execute(
+                text("SELECT name FROM sqlite_master WHERE type = 'table'")
+            )
+        }
+        created = "episode_exports" not in existing
+        conn.execute(text(
+            "CREATE TABLE IF NOT EXISTS episode_exports ("
+            "id VARCHAR(64) NOT NULL PRIMARY KEY, "
+            "project_id VARCHAR(64) NOT NULL, "
+            "episode_id VARCHAR(64) NOT NULL, "
+            "generation_job_id VARCHAR(64) NOT NULL, "
+            "version INTEGER, "
+            "file_path VARCHAR(500) NOT NULL, "
+            "subtitle_path VARCHAR(500), "
+            "mime_type VARCHAR(50) NOT NULL DEFAULT 'video/mp4', "
+            "file_size INTEGER, "
+            "duration FLOAT, "
+            "width INTEGER, "
+            "height INTEGER, "
+            "fps INTEGER, "
+            "subtitle_mode VARCHAR(20) NOT NULL DEFAULT 'burned', "
+            "config_json TEXT NOT NULL DEFAULT '{}', "
+            "shot_manifest_json TEXT NOT NULL DEFAULT '[]', "
+            "notes TEXT, "
+            "created_at DATETIME NOT NULL, "
+            "FOREIGN KEY(project_id) REFERENCES projects(id), "
+            "FOREIGN KEY(episode_id) REFERENCES episodes(id), "
+            "FOREIGN KEY(generation_job_id) REFERENCES generation_jobs(id))"
+        ))
+        conn.execute(text(
+            "CREATE INDEX IF NOT EXISTS ix_episode_exports_episode_id "
+            "ON episode_exports(episode_id)"
+        ))
+        conn.execute(text(
+            "CREATE INDEX IF NOT EXISTS ix_episode_exports_project_id "
+            "ON episode_exports(project_id)"
+        ))
+        conn.execute(text(
+            "CREATE INDEX IF NOT EXISTS ix_episode_exports_generation_job_id "
+            "ON episode_exports(generation_job_id)"
+        ))
+        conn.execute(text(
+            "CREATE UNIQUE INDEX IF NOT EXISTS ux_episode_exports_episode_version "
+            "ON episode_exports(episode_id, version)"
+        ))
+    # 保证 ORM 模型与表定义一致（新库直接建表，旧库由上面的 DDL 兼容）
+    Base.metadata.create_all(engine, tables=[EpisodeExport.__table__])
+    return {"table_created": created}

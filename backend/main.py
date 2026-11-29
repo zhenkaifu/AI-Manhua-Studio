@@ -13,6 +13,7 @@ from schemas import Episode
 from app.api import (
     assets,
     characters,
+    episode_export,
     episodes,
     extraction,
     image_generation,
@@ -31,6 +32,7 @@ from app.workers import generation_worker
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     from app.database.migrations import (
+        migrate_episode_export,
         migrate_generation_progress,
         migrate_production_system,
         migrate_prompt_editing,
@@ -56,6 +58,9 @@ async def lifespan(app: FastAPI):
     voice_result = migrate_voice_generation()
     if voice_result["table_created"]:
         print(f"[migrations] 镜头配音表迁移完成: {voice_result}")
+    export_result = migrate_episode_export()
+    if export_result["table_created"]:
+        print(f"[migrations] 整集导出表迁移完成: {export_result}")
     generation_worker.start()
     try:
         yield
@@ -98,6 +103,7 @@ for router in (
     image_generation.router,
     video_generation.router,
     voice_generation.router,
+    episode_export.router,
     production.router,
 ):
     app.include_router(router, prefix=settings.api_prefix)
