@@ -9,6 +9,21 @@ const emit = defineEmits(['refresh', 'error', 'select-episode']);
 const episode = ref(null); const shots = ref([]); const selectedId = ref(''); const busy = ref(false); const links = ref([]); const quality = ref(null);
 const selected = computed(() => shots.value.find(s => s.id === selectedId.value));
 async function load() { if (!props.episodeId) return; try { episode.value = await api.getEpisode(props.episodeId); shots.value = episode.value.shots; if (!selectedId.value || !shots.value.some(s => s.id === selectedId.value)) selectedId.value = shots.value[0]?.id || ''; await loadLinks(); } catch(e) { emit('error', e.message); } }
+/** 配音同步会写回 ``Shot.duration``：重取镜头后让左侧列表与右侧表单同步回显。 */
+async function reloadShots() {
+  if (!props.episodeId) return;
+  try {
+    const fresh = await api.getEpisode(props.episodeId);
+    shots.value = fresh.shots;
+    if (!shots.value.some((s) => s.id === selectedId.value)) {
+      selectedId.value = shots.value[0]?.id || '';
+    }
+  } catch (e) {
+    emit('error', e.message);
+  }
+  emit('refresh');
+}
+
 async function loadLinks() { links.value = selectedId.value ? await api.getShotLinks(selectedId.value) : []; }
 watch(() => props.episodeId, load, { immediate: true }); watch(selectedId, loadLinks);
 async function generate() { busy.value = true; try { await api.generateStage(props.projectId, 6, props.episodeId); selectedId.value = ''; await load(); emit('refresh'); } catch(e) { emit('error', e.message); } finally { busy.value = false; } }
@@ -29,7 +44,7 @@ defineExpose({ save });
       :episode-id="episodeId"
       :episodes="episodes || []"
       @error="emit('error', $event)"
-      @refresh="emit('refresh')"
+      @refresh="reloadShots"
       @select-episode="emit('select-episode', $event)"
     />
 
@@ -85,7 +100,13 @@ defineExpose({ save });
           </div>
         </div>
         <div class="voice-panel-wrap">
-          <ShotVoicePanel :shot-id="selected.id" :shot-index="selected.shot_index" :dialogue="selected.dialogue" @error="emit('error', $event)" />
+          <ShotVoicePanel
+            :shot-id="selected.id"
+            :shot-index="selected.shot_index"
+            :dialogue="selected.dialogue"
+            @error="emit('error', $event)"
+            @refresh="reloadShots"
+          />
         </div>
       </section>
     </div>

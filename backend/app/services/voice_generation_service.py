@@ -300,6 +300,84 @@ def _shot_has_downstream(db: Session, shot_id: str) -> bool:
     return False
 
 
+def _downstream_summary(db: Session, shot: Shot) -> dict:
+    """下游产物概况，供前端在「同步时长」前提前提示需要复核。
+
+    为什么要单独暴露：同步时长会改写 ``Shot.duration``，而成片里的图片/视频
+    是按旧时长产出的。后端已经会把 ``production_outdated`` 置真，但如果作者
+    在点按钮**之前**看不到「这一改动会让我的图/视频需要复核」，那这个标记
+    就只能事后补救。本函数只读，不写库。
+    """
+    has_images = (
+        db.query(ShotImage.id).filter(ShotImage.shot_id == shot.id).first() is not None
+    )
+    has_videos = (
+        db.query(ShotVideo.id).filter(ShotVideo.shot_id == shot.id).first() is not None
+    )
+    return {
+        "has_images": has_images,
+        "has_videos": has_videos,
+        "needs_review": bool(has_images or has_videos),
+        "production_outdated": bool(shot.production_outdated),
+    }
+
+
+def _batched_downstream(db: Session, shot_ids: list[str]) -> dict[str, dict]:
+    """整集用：两条 SQL 查全图片/视频产物，避免逐镜两查的 N+1。
+
+    语义与 :func:`_downstream_summary` 完全一致，只是把「逐镜查」换成
+    「整批查」。整集总览会被前端以 2.5 秒间隔轮询，N+1 会白烧 SQLite。
+    """
+    summary = {
+        shot_id: {"has_images": False, "has_videos": False, "needs_review": False}
+        for shot_id in shot_ids
+    }
+    if not shot_ids:
+        return summary
+    with_images = {
+        row[0]
+        for row in db.query(ShotImage.shot_id)
+        .filter(ShotImage.shot_id.in_(shot_ids))
+        .distinct()
+    }
+    with_videos = {
+        row[0]
+        for row in db.query(ShotVideo.shot_id)
+        .filter(ShotVideo.shot_id.in_(shot_ids))
+        .distinct()
+    }
+    for shot_id, item in summary.items():
+        item["has_images"] = shot_id in with_images
+        item["has_videos"] = shot_id in with_videos
+        item["needs_review"] = bool(item["has_images"] or item["has_videos"])
+    return summary
+
+
+def _batched_last_jobs(db: Session, shot_ids: list[str]) -> dict[str, GenerationJob]:
+    """整集用：一次取回每个分镜「最近一次」配音任务。
+
+    为什么需要「最近一次」：``/shots/{id}/voices`` 的 ``active_job`` 只包含
+    ``pending`` / ``running``。任务一旦失败或被取消就从 ``active_job`` 里消失，
+    前端若只看它，就再也看不到失败原因、也永远渲染不出「重新排队」按钮。
+    """
+    if not shot_ids:
+        return {}
+    rows = (
+        db.query(GenerationJob)
+        .filter(
+            GenerationJob.target_type == TARGET_TYPE,
+            GenerationJob.target_id.in_(shot_ids),
+        )
+        # 倒序 + setdefault：每条分镜只保留最新那条，与 ``_last_job`` 同一口径
+        .order_by(GenerationJob.created_at.desc())
+        .all()
+    )
+    latest: dict[str, GenerationJob] = {}
+    for job in rows:
+        latest.setdefault(job.target_id or "", job)
+    return latest
+
+
 def apply_timing(db: Session, shot: Shot, timing: dict, dry_run: bool = True) -> dict:
     """把建议时长写回 ``Shot.duration``（``dry_run=True`` 时只预览不落库）。
 
@@ -854,6 +932,10 @@ def list_shot_voices(db: Session, shot_id: str) -> dict:
         "character_id": recommendation["character_id"],
         "character_name": recommendation["character_name"],
         "voice_notice": recommendation["notice"],
+        # 角色档案默认音色 / 全局默认音色各自的原值：前端据此告诉作者
+        # 「这个声音是角色的、还是 .env 的」，不硬编码任何音色名。
+        "character_default_voice": recommendation["character_default_voice"],
+        "global_default_voice": recommendation["global_default_voice"],
         "voices": [_voice_out(db, v) for v in voices],
         "selected_voice_id": selected.id if (selected and selected.is_selected) else None,
         "active_job": _job_out(active, db) if active else None,
@@ -861,6 +943,9 @@ def list_shot_voices(db: Session, shot_id: str) -> dict:
         "last_job_error": (
             last.error_message if last and last.status == "failed" else None
         ),
+        # 最近一次任务全量信息（含 failed / cancelled）：前端用它渲染失败原因
+        # 与「重新排队」入口。active_job 只含 pending/running，单靠它无法重试。
+        "last_job": _job_out(last, db) if last else None,
         # 「配音时长同步至镜头时长」所需字段（真实实测值，不估算）
         "timing": timing,
         "voice_duration": timing["voice_duration"],
@@ -868,6 +953,8 @@ def list_shot_voices(db: Session, shot_id: str) -> dict:
         "suggested_shot_duration": timing["suggested_shot_duration"],
         "duration_delta": timing["duration_delta"],
         "needs_sync": timing["needs_sync"],
+        # 已有图片/视频时，同步时长会让下游需要复核；提前告知而不是事后补救
+        "downstream": _downstream_summary(db, shot),
     }
 
 
@@ -883,6 +970,11 @@ def episode_voices(db: Session, episode_id: str) -> dict:
     # 说话人 → 角色的判定索引一次性预取：否则逐镜解析推荐音色会重复查
     # 「项目 + 全量角色 + 全量关联」，30 个镜头就是上百条 SQL。
     speaker_index = _speaker_index_for_episode(db, episode)
+    shot_ids = [shot.id for shot in shots]
+    # 整批预取「最近任务 / 下游产物」：整集总览会被前端 2.5 秒轮询一次，
+    # 逐镜查询会退化成 N+1。两条批查询与镜头数无关。
+    last_jobs = _batched_last_jobs(db, shot_ids)
+    downstream_map = _batched_downstream(db, shot_ids)
     items = []
     total_duration = 0.0
     voiced_count = 0
@@ -930,9 +1022,18 @@ def episode_voices(db: Session, episode_id: str) -> dict:
                 "character_id": recommendation["character_id"],
                 "character_name": recommendation["character_name"],
                 "voice_notice": recommendation["notice"],
+                "character_default_voice": recommendation["character_default_voice"],
+                "global_default_voice": recommendation["global_default_voice"],
                 "voices": [_voice_out(db, v) for v in voices],
                 "selected_voice_id": selected.id if selected else None,
                 "active_job": _job_out(active, db) if active else None,
+                "last_job": (
+                    _job_out(last_jobs[shot.id], db) if shot.id in last_jobs else None
+                ),
+                "downstream": downstream_map.get(
+                    shot.id,
+                    {"has_images": False, "has_videos": False, "needs_review": False},
+                ),
                 # 与 /shots/{id}/voices 完全一致的字段，前端可复用同一套展示
                 "timing": timing,
                 "voice_duration": timing["voice_duration"],

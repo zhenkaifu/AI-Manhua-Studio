@@ -149,6 +149,27 @@ export const api = {
   retryVoiceJob: (jid) => req(`/voice-jobs/${jid}/retry`, { method: "POST" }),
   voiceFileUrl: (vid) => `${API}/voices/${vid}/file`,
 
+  // 只读解析：该镜头默认会用哪个音色、为什么（角色默认 / 全局默认 / 显式），
+  // 供角色档案改过音色后即时刷新提示，不创建任务、不改任何记录。
+  voiceResolution: (sid) => req(`/shots/${sid}/voice-resolution`),
+
+  // 配音时长 ↔ 镜头时长同步（T1 后端接口）
+  //   shotVoiceTiming → {shot_duration, voice_duration, suggested_duration,
+  //                      suggested_shot_duration, duration_delta, needs_sync,
+  //                      voice_is_selected, voice_fell_back, notice, ...}
+  // 所有时长都是 ffprobe 实测；没有配音 / 探测失败时为 null，前端显示「时长未知」。
+  shotVoiceTiming: (sid) => req(`/shots/${sid}/voice-timing`),
+  episodeVoiceTiming: (eid) => req(`/episodes/${eid}/voice-timing`),
+  // apply=false（默认）只预览「将会改成多少」，apply=true 才真正写回 Shot.duration
+  syncShotVoiceDuration: (sid, apply = false) =>
+    req(`/shots/${sid}/voice-duration/sync?apply=${apply ? "true" : "false"}`, {
+      method: "POST",
+    }),
+  syncEpisodeVoiceDurations: (eid, apply = false) =>
+    req(`/episodes/${eid}/voice-duration/sync?apply=${apply ? "true" : "false"}`, {
+      method: "POST",
+    }),
+
   /** 任务是否仍可观察（排队 / 运行）。前端据此决定是否轮询，不推测进度。 */
   isJobActive: (job) => !!job && ["pending", "running"].includes(job.status),
 
