@@ -34,6 +34,8 @@ PROJECT_ROOT = BACKEND_ROOT.parent
 PROTECTED_DB_PATH = (PROJECT_ROOT / "data" / "database" / "manhua.db").resolve()
 #: 受保护的目录，测试前后比对指纹
 PROTECTED_DB_DIR = PROTECTED_DB_PATH.parent
+#: 作者真实媒体目录（图片 / 视频 / 配音 / 临时文件），测试期间**不得新增或修改**
+PROTECTED_DATA_DIR = (PROJECT_ROOT / "data").resolve()
 
 #: 代表“非文件数据库”的目标，不需要做路径校验
 _MEMORY_TARGETS = frozenset({"", ":memory:", ":memory"})
@@ -153,6 +155,28 @@ def protected_fingerprints(directory: Path | None = None) -> dict[str, Any]:
         for path in sorted(directory.rglob("*"))
         if path.is_file()
     }
+
+
+def data_media_fingerprint(directory: Path | None = None) -> dict[str, tuple[int, int]]:
+    """对整个 ``data/`` 取轻量指纹（相对路径 -> 大小 + mtime）。
+
+    只用 ``stat``，不做内容哈希：``data/projects`` 可能有上百 MB 素材，
+    每个测试会话前后各扫一次即可，目的是**发现是否有测试绕过了媒体目录隔离**
+    而在作者真实数据目录里新增/修改文件。
+    """
+    directory = Path(directory) if directory is not None else PROTECTED_DATA_DIR
+    if not directory.is_dir():
+        return {}
+    result: dict[str, tuple[int, int]] = {}
+    for path in sorted(directory.rglob("*")):
+        if not path.is_file():
+            continue
+        try:
+            stat = path.stat()
+        except OSError:  # 扫描期间被并发删除/替换，忽略即可
+            continue
+        result[str(path.relative_to(directory))] = (stat.st_size, stat.st_mtime_ns)
+    return result
 
 
 @contextmanager

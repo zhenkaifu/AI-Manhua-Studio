@@ -1,7 +1,6 @@
 from fastapi import HTTPException
 from sqlalchemy.orm import Session
 
-from app.core.paths import DATA_DIR
 from app.database.models import (
     ApprovalRecord, Asset, Character, Episode, Extraction, GenerationJob,
     ProductionRevision, ProductionState, Project, Prop, Scene, Shot, ShotEntityLink, ShotImage,

@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from fastapi import HTTPException
 from sqlalchemy.orm import Session
 
-from app.core.paths import DATA_DIR
+from app.core.paths import data_dir
 from app.database.models import Asset, Episode, GenerationJob, Shot, ShotImage, ShotVideo
 from app.services.episode_service import get_shot
 from app.services.image_generation_service import _job_out
@@ -135,7 +135,7 @@ async def run_job(job_id: str, provider) -> None:
         source = db.get(Asset, config.get("source_asset_id"))
         if not source:
             raise RuntimeError("任务冻结的定稿图片记录已丢失")
-        source_path = DATA_DIR / source.file_path
+        source_path = data_dir() / source.file_path
         job.status = "running"
         job.progress = 0
         job.progress_message = "准备 LTX-Video 模型与定稿图片"
@@ -167,7 +167,7 @@ async def run_job(job_id: str, provider) -> None:
         if is_cancelled():
             return
         rel_path = f"projects/{job.project_id}/videos/{uuid.uuid4().hex[:12]}.mp4"
-        output_path = DATA_DIR / rel_path
+        output_path = data_dir() / rel_path
         output_path.parent.mkdir(parents=True, exist_ok=True)
         output_path.write_bytes(content)
         asset = Asset(

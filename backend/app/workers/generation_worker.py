@@ -8,6 +8,10 @@ _task: asyncio.Task | None = None
 _loop_owner: asyncio.AbstractEventLoop | None = None
 _provider = ComfyUIProvider()
 
+#: 配音任务不经过 ComfyUI：Provider 由 services 层按 ``TTS_PROVIDER`` 现取，
+#: 因此队列空闲时也不能因为「有配音任务」而去拉起 / 关闭 ComfyUI 进程。
+_VOICE_TARGET_TYPE = "voice"
+
 
 def enqueue(job_id: str) -> None:
     if _queue is not None and _loop_owner is not None and not _loop_owner.is_closed():
@@ -19,6 +23,7 @@ async def available_models() -> dict:
 
 
 def _has_active_jobs() -> bool:
+    """是否存在尚未完成的「需要 ComfyUI」的任务（配音任务不算）。"""
     from app.database.connection import SessionLocal
     from app.database.models import GenerationJob
 
@@ -26,7 +31,10 @@ def _has_active_jobs() -> bool:
     try:
         return (
             db.query(GenerationJob.id)
-            .filter(GenerationJob.status.in_(["pending", "running"]))
+            .filter(
+                GenerationJob.status.in_(["pending", "running"]),
+                GenerationJob.target_type != _VOICE_TARGET_TYPE,
+            )
             .first()
             is not None
         )
@@ -59,10 +67,15 @@ async def _loop() -> None:
             db = SessionLocal()
             try:
                 job = db.get(GenerationJob, job_id)
-                is_video = job is not None and job.target_type == "video"
+                target_type = job.target_type if job is not None else None
             finally:
                 db.close()
-            if is_video:
+            if target_type == _VOICE_TARGET_TYPE:
+                # 配音是纯网络 I/O，不需要 ComfyUI 进程与显存。
+                from app.services import voice_generation_service
+
+                await voice_generation_service.run_job(job_id)
+            elif target_type == "video":
                 await video_generation_service.run_job(job_id, _provider)
             else:
                 await image_generation_service.run_job(job_id, _provider)

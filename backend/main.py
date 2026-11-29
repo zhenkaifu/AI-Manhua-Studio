@@ -22,6 +22,7 @@ from app.api import (
     scenes,
     shots,
     video_generation,
+    voice_generation,
 )
 from app.core.config import settings
 from app.workers import generation_worker
@@ -35,6 +36,7 @@ async def lifespan(app: FastAPI):
         migrate_prompt_editing,
         migrate_shot_image_versions,
         migrate_story_first_workflow,
+        migrate_voice_generation,
     )
     result = migrate_shot_image_versions()
     if result["columns_added"] or result["versions_backfilled"]:
@@ -51,6 +53,9 @@ async def lifespan(app: FastAPI):
     story_first_result = migrate_story_first_workflow()
     if not story_first_result["already_applied"]:
         print(f"[migrations] Story Bible 优先流程迁移完成: {story_first_result}")
+    voice_result = migrate_voice_generation()
+    if voice_result["table_created"]:
+        print(f"[migrations] 镜头配音表迁移完成: {voice_result}")
     generation_worker.start()
     try:
         yield
@@ -92,6 +97,7 @@ for router in (
     shots.router,
     image_generation.router,
     video_generation.router,
+    voice_generation.router,
     production.router,
 ):
     app.include_router(router, prefix=settings.api_prefix)

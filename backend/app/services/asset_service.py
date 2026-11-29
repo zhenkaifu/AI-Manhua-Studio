@@ -6,7 +6,7 @@ from fastapi import HTTPException, UploadFile
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
-from app.core.paths import DATA_DIR, PROJECTS_DIR
+from app.core.paths import data_dir, projects_dir
 from app.database.models import Asset, Character, Prop, Scene
 
 EXT_BY_MIME = {
@@ -72,10 +72,10 @@ async def save_upload(
     ext = EXT_BY_MIME[file.content_type]
     # 不使用用户原始文件名，生成安全的唯一名称
     rel_dir = Path("projects") / project_id / subdir
-    abs_dir = DATA_DIR / rel_dir
+    abs_dir = data_dir() / rel_dir
     abs_dir.mkdir(parents=True, exist_ok=True)
     rel_path = rel_dir / f"{uuid.uuid4().hex[:12]}{ext}"
-    (DATA_DIR / rel_path).write_bytes(data)
+    (data_dir() / rel_path).write_bytes(data)
 
     w, h = _image_size(data, file.content_type)
 
@@ -112,7 +112,7 @@ def get_asset(db: Session, asset_id: str) -> Asset:
 
 def get_asset_file(db: Session, asset_id: str) -> tuple[Path, str]:
     a = get_asset(db, asset_id)
-    path = DATA_DIR / a.file_path
+    path = data_dir() / a.file_path
     if not path.exists():
         raise HTTPException(status_code=404, detail="图片文件已丢失")
     return path, a.mime_type
@@ -130,7 +130,7 @@ def delete_asset(db: Session, asset_id: str) -> dict:
     db.query(Prop).filter(Prop.reference_asset_id == asset_id).update(
         {"reference_asset_id": None}
     )
-    path = DATA_DIR / a.file_path
+    path = data_dir() / a.file_path
     db.delete(a)
     db.commit()
     if path.exists():

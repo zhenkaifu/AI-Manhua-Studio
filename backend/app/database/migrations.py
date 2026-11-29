@@ -391,3 +391,63 @@ def migrate_story_first_workflow() -> dict:
         "approvals_shifted": moved_approvals,
         "chapter_states_created": created_chapter_states,
     }
+
+
+# ---------- P1：镜头配音（Edge-TTS）版本表 ----------
+
+def migrate_voice_generation() -> dict:
+    """新增 ``shot_voices`` 表与唯一索引，幂等。
+
+    配音遵循「只增不改」：每次重新生成都插入新版本，人工选定的历史版本
+    不会被覆盖。旧库升级只建表，不改动任何既有图片、视频或剧本记录。
+    """
+    from app.database.connection import Base
+    from app.database.models import ShotVoice
+
+    created = False
+    with engine.begin() as conn:
+        existing = {
+            r[0]
+            for r in conn.execute(
+                text("SELECT name FROM sqlite_master WHERE type = 'table'")
+            )
+        }
+        created = "shot_voices" not in existing
+        conn.execute(text(
+            "CREATE TABLE IF NOT EXISTS shot_voices ("
+            "id VARCHAR(64) NOT NULL PRIMARY KEY, "
+            "shot_id VARCHAR(64) NOT NULL, "
+            "asset_id VARCHAR(64) NOT NULL, "
+            "generation_job_id VARCHAR(64) NOT NULL, "
+            "version INTEGER, "
+            "text TEXT NOT NULL DEFAULT '', "
+            "voice VARCHAR(100) NOT NULL DEFAULT '', "
+            "provider VARCHAR(30) NOT NULL DEFAULT 'edge-tts', "
+            "rate VARCHAR(20) NOT NULL DEFAULT '+0%', "
+            "pitch VARCHAR(20) NOT NULL DEFAULT '+0Hz', "
+            "volume VARCHAR(20) NOT NULL DEFAULT '+0%', "
+            "duration FLOAT, "
+            "is_selected BOOLEAN NOT NULL DEFAULT 0, "
+            "created_at DATETIME NOT NULL, "
+            "FOREIGN KEY(shot_id) REFERENCES shots(id), "
+            "FOREIGN KEY(asset_id) REFERENCES assets(id), "
+            "FOREIGN KEY(generation_job_id) REFERENCES generation_jobs(id))"
+        ))
+        conn.execute(text(
+            "CREATE INDEX IF NOT EXISTS ix_shot_voices_shot_id ON shot_voices(shot_id)"
+        ))
+        conn.execute(text(
+            "CREATE UNIQUE INDEX IF NOT EXISTS ux_shot_voices_shot_version "
+            "ON shot_voices(shot_id, version)"
+        ))
+        # 历史库中若存在同一镜头多个「选中」版本，只保留最新一条选中，
+        # 避免后续 select 逻辑出现歧义（不会删除任何音频记录）。
+        conn.execute(text(
+            "UPDATE shot_voices SET is_selected = 0 WHERE is_selected = 1 AND id NOT IN ("
+            "SELECT id FROM ("
+            "SELECT id, ROW_NUMBER() OVER (PARTITION BY shot_id ORDER BY created_at DESC, id DESC) AS rn "
+            "FROM shot_voices WHERE is_selected = 1) WHERE rn = 1)"
+        ))
+    # 保证 ORM 模型与该表定义一致（新增列只在新建库时生效，旧库由上面的 DDL 兼容）
+    Base.metadata.create_all(engine, tables=[ShotVoice.__table__])
+    return {"table_created": created}

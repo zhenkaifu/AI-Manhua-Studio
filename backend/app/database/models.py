@@ -267,6 +267,42 @@ class ShotVideo(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 
 
+class ShotVoice(Base):
+    """一个分镜台词的配音版本；重新生成只新增、不覆盖已选定的历史版本。
+
+    台词原文、声音与音色参数都由 ``GenerationJob`` 在任务创建时冻结快照，
+    这里保存「本次实际合成结果」的客观事实：用了哪份文本、哪个声音、
+    哪个 Provider、音频指向哪个 Asset，以及试听所需的时长信息。
+    """
+
+    __tablename__ = "shot_voices"
+
+    id: Mapped[str] = mapped_column(
+        String(64), primary_key=True, default=lambda: generate_id("voice")
+    )
+    shot_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("shots.id"), index=True
+    )
+    asset_id: Mapped[str] = mapped_column(String(64), ForeignKey("assets.id"))
+    generation_job_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("generation_jobs.id")
+    )
+    #: 每个 Shot 内自增的版本号，(shot_id, version) 有唯一索引
+    version: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    #: 本次实际送入 TTS 的完整台词（不截断，便于与剧本原文对照）
+    text: Mapped[str] = mapped_column(Text, default="")
+    voice: Mapped[str] = mapped_column(String(100), default="")
+    provider: Mapped[str] = mapped_column(String(30), default="edge-tts")
+    rate: Mapped[str] = mapped_column(String(20), default="+0%")
+    pitch: Mapped[str] = mapped_column(String(20), default="+0Hz")
+    volume: Mapped[str] = mapped_column(String(20), default="+0%")
+    #: 真实时长（秒），由 ffprobe 实测；探测失败时为 None，绝不猜测
+    duration: Mapped[float | None] = mapped_column(nullable=True)
+    #: 是否被人工选为最终配音（同一 Shot 内唯一）
+    is_selected: Mapped[bool] = mapped_column(default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
 class ShotEntityLink(Base):
     """分镜与角色/场景档案的关联。保存 ID 而非名字，角色改名后关联仍有效。"""
 

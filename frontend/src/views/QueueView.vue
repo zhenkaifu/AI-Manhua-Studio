@@ -17,9 +17,11 @@ const STATUS = {
   failed: "失败",
   cancelled: "已取消",
 };
-const TYPE = { shot: "分镜图片", character: "角色", scene: "场景", prop: "道具", video: "分镜视频" };
-function modelLabel(modelId) {
+const TYPE = { shot: "分镜图片", character: "角色", scene: "场景", prop: "道具", video: "分镜视频", voice: "镜头配音" };
+function modelLabel(modelId, targetType) {
   if (!modelId) return "";
+  // 配音任务的 generation_model 存的是 Edge-TTS 声音名，不是图片模型
+  if (targetType === "voice") return `声音 ${modelId}`;
   if (modelId.startsWith("fast:sd15:")) return "快速分镜 · SD 1.5 LCM＋IPAdapter";
   if (modelId.startsWith("checkpoint:")) {
     const [, family, name] = modelId.split(":");
@@ -126,15 +128,21 @@ onBeforeUnmount(() => clearInterval(timer));
               <div class="progress-fill" :class="{ waiting: job.status === 'pending' }" :style="{ width: `${job.progress}%` }"></div>
             </div>
             <p class="muted job-detail">
-              {{ job.target_type === 'video' ? 'AnimateDiff · 1 个 MP4' : job.current_variation ? `当前第 ${job.current_variation}/${job.variations} 张` : `${job.variations} 张候选图` }}
-              · {{ job.width }}×{{ job.height }} · {{ job.steps }} 步
-              · {{ modelLabel(job.generation_model) }}
+              <template v-if="job.target_type === 'voice'">
+                Edge-TTS · 单个 MP3 · {{ modelLabel(job.generation_model, 'voice') }}
+              </template>
+              <template v-else>
+                {{ job.target_type === 'video' ? 'AnimateDiff · 1 个 MP4' : job.current_variation ? `当前第 ${job.current_variation}/${job.variations} 张` : `${job.variations} 张候选图` }}
+                · {{ job.width }}×{{ job.height }} · {{ job.steps }} 步
+                · {{ modelLabel(job.generation_model, job.target_type) }}
+              </template>
             </p>
             <p class="muted job-reference">
               <template v-if="job.target_type === 'video'">已冻结定稿分镜图 · AnimateDiff Evolved</template>
               <template v-else-if="job.reference_summary">
                 {{ job.reference_summary.count ? `已冻结 ${job.reference_summary.count} 张资产参考图（角色 ${job.reference_summary.character.length} · 场景 ${job.reference_summary.scene.length}）` : '未使用资产参考图' }}
               </template>
+              <template v-else-if="job.target_type === 'voice'">台词与音色参数已冻结进任务快照</template>
               <template v-else>{{ job.target_type === 'shot' ? '历史任务未冻结参考图' : '档案生成不使用资产参考图' }}</template>
               <span v-if="job.workflow_name"> · {{ job.workflow_name }}</span>
             </p>
@@ -142,13 +150,15 @@ onBeforeUnmount(() => clearInterval(timer));
 
           <div v-else class="finished-row">
             <video v-if="job.target_type === 'video' && job.result_asset_id" :src="api.assetFileUrl(job.result_asset_id)" class="result-thumb" muted playsinline preload="metadata"></video>
+            <audio v-else-if="job.target_type === 'voice' && job.result_asset_id" :src="api.assetFileUrl(job.result_asset_id)" class="result-audio" controls preload="none"></audio>
             <img v-else-if="job.result_asset_id" :src="api.assetFileUrl(job.result_asset_id)" :alt="job.target_name" class="result-thumb" />
             <div>
               <p v-if="job.status === 'failed'" class="error job-error">{{ job.error_message }}</p>
-              <p v-else class="muted job-detail">{{ fmtTime(job.completed_at || job.created_at) }} · {{ job.target_type === 'video' ? 'MP4 视频' : `${job.variations} 张` }}</p>
+              <p v-else class="muted job-detail">{{ fmtTime(job.completed_at || job.created_at) }} · {{ job.target_type === 'video' ? 'MP4 视频' : job.target_type === 'voice' ? 'MP3 配音' : `${job.variations} 张` }}</p>
               <p class="muted job-reference">
-                {{ modelLabel(job.generation_model) }} ·
-                <template v-if="job.target_type === 'video'">定稿图动画化</template>
+                {{ modelLabel(job.generation_model, job.target_type) }} ·
+                <template v-if="job.target_type === 'voice'">剧本台词配音</template>
+                <template v-else-if="job.target_type === 'video'">定稿图动画化</template>
                 <template v-else-if="job.reference_summary">
                   {{ job.reference_summary.count ? `${job.reference_summary.count} 张资产参考图` : '未使用资产参考图' }}
                 </template>
@@ -167,8 +177,8 @@ onBeforeUnmount(() => clearInterval(timer));
 
     <section v-else class="empty-queue">
       <div class="empty-icon" aria-hidden="true">✓</div>
-      <h3>{{ tab === 'active' ? '当前没有排队或生成中的图片' : '还没有生成记录' }}</h3>
-      <p class="muted">可从分镜画廊、角色或场景页面发起生成。</p>
+      <h3>{{ tab === 'active' ? '当前没有排队或生成中的任务' : '还没有生成记录' }}</h3>
+      <p class="muted">可从分镜画廊、分镜制作或角色、场景页面发起生成。</p>
     </section>
   </div>
 </template>
@@ -201,6 +211,7 @@ onBeforeUnmount(() => clearInterval(timer));
 .job-actions { flex-shrink: 0; }
 .finished-row { display: flex; align-items: center; gap: 12px; margin-top: 10px; }
 .result-thumb { width: 64px; height: 48px; object-fit: cover; border-radius: 6px; }
+.result-audio { width: 200px; height: 34px; }
 .job-error { font-size: 13px; margin: 6px 0 0; max-width: 680px; }
 .empty-queue { text-align: center; padding: 72px 20px; border: 1px dashed #384155; border-radius: 14px; margin-top: 20px; }
 .empty-icon { color: #86efac; font-size: 24px; margin-bottom: 8px; }

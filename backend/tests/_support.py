@@ -43,6 +43,7 @@ from sqlalchemy.engine import Engine  # noqa: E402
 from sqlalchemy.orm import Session, sessionmaker  # noqa: E402
 
 import db_guard  # noqa: E402  测试期硬防护（DBAPI / Popen / socket）
+from app.core import paths as _paths_mod  # noqa: E402  媒体根目录（用于重定向到临时目录）
 from app.database import connection as _conn_mod  # noqa: E402  模块对象（用于 patch 属性）
 from app.database import init_db, migrations, models  # noqa: E402,F401  确保全表注册
 from app.database.connection import Base, apply_sqlite_pragmas  # noqa: E402
@@ -57,6 +58,7 @@ MIGRATION_CHAIN = (
     "migrate_generation_progress",
     "migrate_production_system",
     "migrate_story_first_workflow",
+    "migrate_voice_generation",
 )
 
 
@@ -70,11 +72,13 @@ def run_migration_chain() -> dict[str, Any]:
 
 @dataclass
 class IsolatedDatabase:
-    """一个测试独占的临时 SQLite 数据库及其会话工厂。"""
+    """一个测试独占的临时 SQLite 数据库、会话工厂与媒体根目录。"""
 
     path: Path
     engine: Engine
     SessionLocal: sessionmaker
+    #: 该测试独占的媒体根目录（图片 / 视频 / 配音都落在这里）
+    media_root: Path | None = None
 
     def session(self) -> Session:
         return self.SessionLocal()
@@ -132,17 +136,24 @@ def isolated_database(path: Path | str | None = None) -> Iterator[IsolatedDataba
     Base.metadata.create_all(engine)
     session_factory = sessionmaker(bind=engine, autoflush=False, autocommit=False)
 
+    # 媒体根目录必须一并重定向：services 层用 ``data_dir()`` 取路径，
+    # 若仍指向真实 data/，测试会在作者的真实资产目录里留下孤儿文件。
+    media_root = db_path.parent / "data"
+
     patches = (
         mock.patch.object(_conn_mod, "engine", engine),
         mock.patch.object(_conn_mod, "SessionLocal", session_factory),
         mock.patch.object(init_db, "engine", engine),
         mock.patch.object(migrations, "engine", engine),
+        mock.patch.object(_paths_mod, "_data_root", media_root),
     )
     with ExitStack() as stack:
         for patcher in patches:
             stack.enter_context(patcher)
+        _paths_mod.ensure_dirs(media_root)
         isolated = IsolatedDatabase(
-            path=db_path, engine=engine, SessionLocal=session_factory
+            path=db_path, engine=engine, SessionLocal=session_factory,
+            media_root=media_root,
         )
         try:
             yield isolated

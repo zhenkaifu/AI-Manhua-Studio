@@ -8,5 +8,7 @@ sqlalchemy
 python-multipart
 websockets
 pypdf
+# 配音（P1）：微软 Edge 朗读协议，无需 API Key
+edge-tts
 # 测试基线（backend/tests/）：pytest + FastAPI TestClient(httpx)
 pytest

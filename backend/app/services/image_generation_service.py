@@ -9,7 +9,7 @@ from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
-from app.core.paths import DATA_DIR
+from app.core.paths import data_dir
 from app.database.models import (
     Asset,
     Character,
@@ -586,7 +586,7 @@ def regenerate_shot(
             asset = db.get(Asset, aid)
             if not asset:
                 raise HTTPException(status_code=400, detail=f"参考素材不存在: {aid}")
-            if not (DATA_DIR / asset.file_path).exists():
+            if not (data_dir() / asset.file_path).exists():
                 raise HTTPException(status_code=400, detail=f"参考素材文件已丢失: {aid}")
         ref_override = json.dumps(
             {
@@ -699,7 +699,7 @@ def _save_entity_reference(
     """保存档案生成图并设为当前参考图，旧资产仍保留在资产库。"""
     folder = {"character": "characters", "scene": "scenes", "prop": "props"}[job.target_type]
     rel_dir = Path("projects") / job.project_id / folder / job.target_id / "generated"
-    out_dir = DATA_DIR / rel_dir
+    out_dir = data_dir() / rel_dir
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / filename).write_bytes(data)
     asset = Asset(
@@ -743,7 +743,7 @@ async def run_job(job_id: str, provider) -> None:
 
         if job.target_type == "shot":
             out_dir = (
-                DATA_DIR / "projects" / job.project_id / "generated"
+                data_dir() / "projects" / job.project_id / "generated"
                 / job.episode_id / job.shot_id
             )
             out_dir.mkdir(parents=True, exist_ok=True)
@@ -769,7 +769,7 @@ async def run_job(job_id: str, provider) -> None:
                     asset = db.get(Asset, aid)
                     if not asset:
                         raise RuntimeError(f"任务冻结的参考素材不存在: {aid}")
-                    path = DATA_DIR / asset.file_path
+                    path = data_dir() / asset.file_path
                     if not path.is_file():
                         raise RuntimeError(f"任务冻结的参考素材文件已丢失: {aid}")
                     ref_paths.append(path)

@@ -1,6 +1,17 @@
 const BASE = "http://127.0.0.1:8000";
 const API = BASE + "/api/v1";
 
+// 后端把声音名以 UTF-8 hex 放进响应头（HTTP 头不支持裸非 ASCII）
+function decodeVoiceHeader(value) {
+  if (!value) return "";
+  try {
+    const bytes = new Uint8Array(value.match(/.{1,2}/g).map((b) => parseInt(b, 16)));
+    return new TextDecoder("utf-8").decode(bytes);
+  } catch {
+    return value;
+  }
+}
+
 async function req(path, options = {}) {
   const r = await fetch(API + path, options);
   if (!r.ok) {
@@ -114,6 +125,40 @@ export const api = {
   getShotPrompt: (sid) => req(`/shots/${sid}/prompt`),
   saveShotPrompt: (sid, data) => json("PUT", `/shots/${sid}/prompt`, data),
   regenerateShot: (sid, data) => json("POST", `/shots/${sid}/regenerate`, data),
+
+  // Voice Generation（P1 · Edge-TTS）
+  voiceVoices: (localePrefix = "zh-") =>
+    req(`/voice-voices?locale_prefix=${encodeURIComponent(localePrefix)}`),
+  voiceConfig: () => req("/voice-config"),
+  shotVoices: (sid) => req(`/shots/${sid}/voices`),
+  episodeVoices: (eid) => req(`/episodes/${eid}/voices`),
+  generateVoice: (sid, data = {}) => json("POST", `/shots/${sid}/generate-voice`, data),
+  regenerateVoice: (sid, data = {}) => json("POST", `/shots/${sid}/regenerate-voice`, data),
+  generateEpisodeVoices: (eid, data = {}) =>
+    json("POST", `/episodes/${eid}/generate-voices`, data),
+  selectVoice: (vid) => req(`/voices/${vid}/select`, { method: "POST" }),
+  cancelVoiceJob: (jid) => req(`/voice-jobs/${jid}/cancel`, { method: "POST" }),
+  retryVoiceJob: (jid) => req(`/voice-jobs/${jid}/retry`, { method: "POST" }),
+  voiceFileUrl: (vid) => `${API}/voices/${vid}/file`,
+
+  // 试听：返回 Blob URL（短音频、不落库）。失败时抛出后端的中文 detail。
+  async previewVoice(sid, data = {}) {
+    const r = await fetch(`${API}/shots/${sid}/voice-preview`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(data),
+    });
+    if (!r.ok) {
+      let msg = r.statusText;
+      try {
+        const d = await r.json();
+        msg = typeof d.detail === "string" ? d.detail : JSON.stringify(d.detail);
+      } catch {}
+      throw new Error(msg);
+    }
+    const blob = await r.blob();
+    return { url: URL.createObjectURL(blob), voice: decodeVoiceHeader(r.headers.get("X-Voice-Name")) };
+  },
 
   // Video Generation（Stage 8）
   episodeVideos: (eid) => req(`/episodes/${eid}/videos`),

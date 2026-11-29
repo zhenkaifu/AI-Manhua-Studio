@@ -40,6 +40,27 @@ def _guard_external_side_effects() -> Iterator[None]:
 
 
 @pytest.fixture(scope="session", autouse=True)
+def _assert_real_data_dir_untouched() -> Iterator[None]:
+    """会话前后比对真实 ``data/`` 指纹。
+
+    这是对「测试必须使用临时目录、严禁污染真实 data/」的硬性兜底：
+    任何一条漏改 ``data_dir()`` 的分支都会在这里立刻暴露。
+    """
+    before = db_guard.data_media_fingerprint()
+    yield
+    after = db_guard.data_media_fingerprint()
+    changed = sorted(
+        key
+        for key in set(before) | set(after)
+        if before.get(key) != after.get(key)
+    )
+    assert not changed, (
+        "测试期间真实 data/ 目录被新增或修改（说明有代码绕过了 media_root 隔离），"
+        f"涉及文件：{changed[:10]}（共 {len(changed)} 个）"
+    )
+
+
+@pytest.fixture(scope="session", autouse=True)
 def _assert_production_db_untouched() -> Iterator[None]:
     """会话前后比对生产库指纹，任何改动都视为严重失败。"""
     before = db_guard.protected_fingerprints()

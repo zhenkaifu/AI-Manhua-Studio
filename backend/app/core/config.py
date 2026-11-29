@@ -12,6 +12,9 @@ load_dotenv(Path(__file__).resolve().parents[2] / ".env")
 #: 本地开发默认值：保持与改造前完全一致，未配置任何环境变量时行为不变
 DEFAULT_COMFYUI_BASE_URL = "http://127.0.0.1:8188"
 
+#: 配音默认声音：中文普通话清朗少年音，适合国漫男主与旁白。
+DEFAULT_TTS_VOICE = "zh-CN-YunxiNeural"
+
 
 def _alias(name: str) -> AliasChoices:
     """同时接受 ``COMFYUI_*`` 与历史 ``MANHUA_COMFYUI_*`` 两种写法。
@@ -20,6 +23,11 @@ def _alias(name: str) -> AliasChoices:
     带前缀的写法保留，避免与本项目原有的 ``MANHUA_`` 约定冲突。
     """
     return AliasChoices(name, f"MANHUA_{name}")
+
+
+def _tts_alias(name: str) -> AliasChoices:
+    """配音配置同时接受 ``TTS_*``、``EDGE_TTS_*`` 与带 ``MANHUA_`` 前缀的写法。"""
+    return AliasChoices(name, f"MANHUA_{name}", name.replace("TTS_", "EDGE_TTS_", 1))
 
 
 class Settings(BaseSettings):
@@ -70,6 +78,39 @@ class Settings(BaseSettings):
     comfyui_job_timeout_seconds: int = Field(
         default=30 * 60,
         validation_alias=_alias("COMFYUI_JOB_TIMEOUT_SECONDS"),
+    )
+
+    # ------------------------------------------------------------- 配音（TTS）
+    # Provider 选择：当前只有 edge-tts。留成配置项，方便以后接云端 TTS
+    # 而不改动 services / api 层的调用方式。
+    tts_provider: str = Field(
+        default="edge-tts",
+        validation_alias=_tts_alias("TTS_PROVIDER"),
+    )
+    #: 未显式指定声音时使用的默认声音。Edge-TTS 无需 API Key，因此这里不含凭据。
+    tts_default_voice: str = Field(
+        default=DEFAULT_TTS_VOICE,
+        validation_alias=_tts_alias("TTS_DEFAULT_VOICE"),
+    )
+    #: 默认音色参数，必须是 Edge-TTS 认得的写法（``+10%`` / ``+0Hz``）。
+    tts_default_rate: str = Field(default="+0%", validation_alias=_tts_alias("TTS_DEFAULT_RATE"))
+    tts_default_pitch: str = Field(default="+0Hz", validation_alias=_tts_alias("TTS_DEFAULT_PITCH"))
+    tts_default_volume: str = Field(default="+0%", validation_alias=_tts_alias("TTS_DEFAULT_VOLUME"))
+    #: 试听片段最长字符数：只截断“试听”，不影响正式配音的完整台词。
+    tts_preview_max_chars: int = Field(
+        default=120, ge=20, le=500, validation_alias=_tts_alias("TTS_PREVIEW_MAX_CHARS")
+    )
+    #: 单条台词的合成超时（秒）。
+    tts_request_timeout: float = Field(
+        default=120.0, validation_alias=_tts_alias("TTS_REQUEST_TIMEOUT")
+    )
+    #: 声音列表查询超时（秒）。
+    tts_voice_list_timeout: float = Field(
+        default=20.0, validation_alias=_tts_alias("TTS_VOICE_LIST_TIMEOUT")
+    )
+    #: 可选代理（形如 ``http://127.0.0.1:7890``）。留空表示直连。
+    tts_proxy: SecretStr = Field(
+        default=SecretStr(""), validation_alias=_tts_alias("TTS_PROXY")
     )
 
     class Config:
