@@ -1,35 +1,68 @@
 <script setup>
-import { onMounted, ref } from 'vue';
+import { onBeforeUnmount, onMounted, ref } from 'vue';
 import { api } from './services/api';
 import SvgIcon from './components/SvgIcon.vue';
 import DashboardView from './views/DashboardView.vue';
 import WorkspaceView from './views/WorkspaceView.vue';
 import AssetLibraryView from './views/AssetLibraryView.vue';
 import SettingsView from './views/SettingsView.vue';
+import { parseHash, pushRoute, subscribeRoute } from './router';
 
 const view = ref('dashboard'); const projects = ref([]); const currentProjectId = ref(''); const initialStage = ref(1); const dashboardKey = ref(0); const error = ref('');
 const NAV = [{ key: 'dashboard', label: '仪表盘', icon: 'grid' }, { key: 'projects', label: '项目', icon: 'folder' }, { key: 'assets', label: '资产库', icon: 'library' }, { key: 'settings', label: '设置', icon: 'settings' }];
+let unsubscribe = null;
 async function loadProjects() { try { projects.value = await api.listProjects(); error.value = ''; } catch (e) { error.value = e.message; } }
-function openWorkspace(id, stage = 1) { currentProjectId.value = id; initialStage.value = Number(stage) || 1; view.value = 'workspace'; }
+function openWorkspace(id, stage = 1) {
+  currentProjectId.value = id; initialStage.value = Number(stage) || 1; view.value = 'workspace';
+  pushRoute(id, initialStage.value);
+}
 function navigate(key) {
   error.value = '';
   if (key === 'projects') {
     let recent = null;
     try { recent = JSON.parse(localStorage.getItem('manhua:last-project') || 'null'); } catch {}
-    const id = projects.value.some(p => p.id === recent?.projectId) ? recent.projectId : projects.value[0]?.id;
-    if (id) openWorkspace(id, id === recent?.projectId ? recent.stage : 1);
+    const id = projects.value.find(p => p.id === recent?.projectId)?.id || projects.value[0]?.id;
+    if (id) openWorkspace(id, id === recent?.projectId ? (recent.stage || 1) : 1);
     else view.value = 'dashboard';
-  } else view.value = key;
+  } else { view.value = key; pushRoute(''); }
 }
-function backToDashboard() { view.value = 'dashboard'; dashboardKey.value++; loadProjects(); }
-onMounted(loadProjects);
+function backToDashboard() { view.value = 'dashboard'; dashboardKey.value++; pushRoute(''); loadProjects(); }
+/** 浏览器前进 / 后退：只同步「当前项目 + 当前阶段」，不重建整个页面。 */
+function onRouteChange(route) {
+  if (!route) return;
+  if (route.projectId !== currentProjectId.value) {
+    currentProjectId.value = route.projectId;
+    view.value = 'workspace';
+  }
+  if (view.value === 'workspace' && Number.isFinite(route.stage)) initialStage.value = route.stage;
+}
+/** 工作区里切阶段时同步 URL，刷新与分享都能回到同一位置。 */
+function onStageChange(stage) {
+  if (!currentProjectId.value) return;
+  pushRoute(currentProjectId.value, stage);
+}
+onMounted(() => {
+  loadProjects();
+  unsubscribe = subscribeRoute(onRouteChange);
+  // 深链接：#/projects/{id}/step/{n}[/stage/{m}] 可直接打开工作区。
+  const route = parseHash(window.location.hash);
+  if (route?.projectId) {
+    currentProjectId.value = route.projectId;
+    initialStage.value = route.stage || 1;
+    view.value = 'workspace';
+  } else if (window.location.hash && window.location.hash !== '#/') {
+    // 无法识别的 hash 直接清掉，避免后续判断反复命中脏值。
+    history.replaceState(null, '', window.location.pathname + window.location.search);
+  }
+});
+onBeforeUnmount(() => { if (unsubscribe) { unsubscribe(); unsubscribe = null; } });
 </script>
 
 <template>
-  <WorkspaceView v-if="view === 'workspace'" :key="currentProjectId" :project-id="currentProjectId" :initial-stage="initialStage" @back="backToDashboard" @project-change="loadProjects" />
+  <WorkspaceView v-if="view === 'workspace'" :key="currentProjectId" :project-id="currentProjectId" :initial-stage="initialStage" @back="backToDashboard" @project-change="loadProjects" @stage-change="onStageChange" />
   <div v-else class="app-shell">
     <header class="app-header">
-      <button class="brand" @click="view = 'dashboard'"><span class="brand-mark"><i></i><i></i><i></i></span><span><strong>AI Manhua Studio</strong><small>AI 漫剧创作工作台</small></span></button>
+      <button class="brand" @click="navigate('dashboard')"><span class="brand-mark"><i></i><i></i><i></i></span><span><strong>AI Manhua Studio</strong><small>AI 漫剧创作工作台</small></span></button>
       <nav class="main-nav" aria-label="主导航"><button v-for="item in NAV" :key="item.key" :class="{ active: view === item.key }" @click="navigate(item.key)"><SvgIcon :name="item.icon" :size="17" /><span>{{ item.label }}</span></button></nav>
       <div class="local-badge"><i></i>本地工作区</div>
     </header>

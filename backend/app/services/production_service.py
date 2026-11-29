@@ -623,7 +623,11 @@ async def extract_assets_from_scripts(db: Session, project_id: str) -> dict:
     ).all()
     scripts = [workflow_service.content(state) for state in states]
     if not scripts:
-        raise HTTPException(409, "请先在剧本制作阶段审批至少一集剧本")
+        raise HTTPException(
+            409,
+            "AI 提取资产需要先在「剧本制作」审批至少一集剧本；"
+            "你也可以直接手工新建角色 / 场景档案，资产阶段不设审批门槛",
+        )
     system = """你是漫剧资产总监。只提取必须建立独立参考图、需要跨镜头或跨剧集保持视觉一致性的资产。
 重要度规则：主要角色、反复出现且有辨识特征的角色必须提取；反复出现的核心地点、世界观标志性地点必须提取；推动剧情、反复使用或有独特外观的关键道具必须提取。
 一次性街道、普通房间、路人、泛化人群、桌椅草木等临时背景或普通陈设不要建立资产，放入 deferred_backgrounds，之后在分镜画面 Prompt 中直接描述，避免浪费生成资源。即使剧本提到了，也不要为了凑数创建。
