@@ -8,6 +8,9 @@ sqlalchemy
 python-multipart
 websockets
 pypdf
+# 图片处理（P1）：多参考图缩放（comfyui_provider）与字幕烧录/封面（ffmpeg_provider）
+# 干净容器只装本文件时也必须带上，否则会 ModuleNotFoundError: No module named 'PIL'
+Pillow
 # 配音（P1）：微软 Edge 朗读协议，无需 API Key
 edge-tts
 # 测试基线（backend/tests/）：pytest + FastAPI TestClient(httpx)
