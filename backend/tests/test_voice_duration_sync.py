@@ -638,3 +638,275 @@ def test_http_episode_sync_and_unknown_shot(timing_client):
         f"{prefix}/shots/shot_missing/voice-duration/sync"
     )
     assert missing_sync.status_code == 404
+
+
+# ------------------------------------------- 先配音 → 同步时长 → 再定长生成视频
+#
+# 覆盖 T2 验收：视频任务必须严格按「定稿配音实测时长 → 回写 Shot.duration →
+# 按写回后的时长定长」的顺序建任务；没有实测时长时给出显式中文原因，
+# 毫无依据（既无配音、剧本时长也空）时直接 409，绝不用默认值糊过去。
+# 视频生成的 worker 在快照缺失/自相矛盾时必须失败，不得回退到别的秒数。
+
+def _select_image(db, shot) -> ShotImage:
+    """给镜头挂一张定稿图片，让 ``create_job`` 能通过「先选图」前置校验。"""
+    from app.database.models import Episode
+
+    row = db.get(Shot, shot.id)
+    project_id = db.get(Episode, row.episode_id).project_id
+    asset = Asset(project_id=project_id, asset_type="shot_image",
+                  file_path="projects/p/shot.png", mime_type="image/png")
+    db.add(asset)
+    db.flush()
+    # shot_images.generation_job_id 是 NOT NULL：图片必须挂在一个真实任务上
+    job = GenerationJob(
+        project_id=project_id, episode_id=row.episode_id, shot_id=shot.id,
+        target_type="shot", target_id=shot.id, prompt="定稿图片", seed=1,
+    )
+    db.add(job)
+    db.flush()
+    image = ShotImage(shot_id=shot.id, asset_id=asset.id,
+                      generation_job_id=job.id,
+                      variation_index=1, version=1, is_selected=True)
+    db.add(image)
+    db.commit()
+    db.refresh(image)
+    return image
+
+
+def _video_snapshot(job: GenerationJob) -> dict:
+    return json.loads(job.reference_override or "{}")
+
+
+def test_frame_plan_returns_real_quantized_duration():
+    """帧数必须是 8n+1，且 actual_duration 如实反映量化后的真实时长。"""
+    from app.services import video_generation_service as vs
+
+    plan = vs.frame_plan(3, 8)
+    assert plan["frames"] % 8 == 1
+    assert plan["frames"] >= 9
+    assert plan["fps"] == 8
+    assert plan["duration"] == 3.0
+    assert plan["actual_duration"] == pytest.approx(plan["frames"] / 8, abs=1e-3)
+
+    # 极短时长不能算出 0 帧
+    tiny = vs.frame_plan(0.2, 8)
+    assert tiny["frames"] == 9
+
+
+def test_create_job_syncs_shot_duration_from_final_voice_first(db_session):
+    """铁律：实测配音时长先回写 Shot.duration，任务快照再按写回值定长。"""
+    from app.services import video_generation_service as vs
+
+    db = db_session
+    _, _, shots = _make_episode(db, ["林昭：这条街我走过一千次。"], [4])
+    shot = shots[0]
+    _select_image(db, shot)
+    # 定稿配音 2.45 秒 → 建议 2.8 秒 → 取整写回 3 秒
+    _generate_voice(db, shot.id, MeasuredVoiceProvider(seconds=2.45))
+    db.expire_all()
+    assert db.get(Shot, shot.id).duration == 4  # 生成视频前尚未同步
+
+    created = vs.create_job(db, shot.id, "推镜", "模糊", None, 512, 288, None, 8, 8)
+    db.expire_all()
+
+    synced = db.get(Shot, shot.id).duration
+    assert synced == 3, "必须先按定稿配音实测时长回写剧本时长"
+    assert created["duration_synced"] is True
+    assert created["duration_source"] == vs.DURATION_SOURCE_VOICE
+    assert created["duration_source_label"] == "定稿配音实测时长"
+    assert created["duration"] == float(synced), "视频时长必须等于同步后的镜头时长"
+
+    job = db.get(GenerationJob, created["id"])
+    snapshot = _video_snapshot(job)
+    assert snapshot["duration"] == float(synced)
+    assert snapshot["duration_source"] == vs.DURATION_SOURCE_VOICE
+    assert snapshot["voice_duration"] == pytest.approx(2.45, abs=1e-3)
+    # 快照里的 frames / fps / duration 必须自洽，成片时长才解释得通
+    assert snapshot["frames"] % 8 == 1
+    assert snapshot["actual_duration"] == pytest.approx(
+        snapshot["frames"] / snapshot["fps"], abs=1e-3
+    )
+
+
+def test_resolve_video_duration_prefers_voice_and_reports_script_delta(db_session):
+    """请求的秒数与配音实测不一致时，以配音为准并给出中文说明。"""
+    from app.services import video_generation_service as vs
+
+    db = db_session
+    _, _, shots = _make_episode(db, ["林昭：这条街我走过一千次。"], [4])
+    shot = shots[0]
+    _generate_voice(db, shot.id, MeasuredVoiceProvider(seconds=2.45))
+    db.expire_all()
+
+    voice = vs._final_voice(db, shot.id)
+    timing = vs.resolve_video_duration(db, shot, voice, requested=8)
+    assert timing["source"] == vs.DURATION_SOURCE_VOICE
+    assert timing["duration"] == 3.0
+    assert timing["script_duration"] == 4
+    assert timing["synced"] is True
+    assert "不一致" in (timing["notice"] or "")
+    assert "8.00 秒" in (timing["notice"] or "")
+
+
+def test_create_job_never_falls_back_to_default_duration_without_voice(db_session):
+    """缺配音且剧本有长度：显式降级为剧本时长，并如实记录中文原因。"""
+    from app.services import video_generation_service as vs
+
+    db = db_session
+    _, _, shots = _make_episode(db, ["林昭：这条街我走过一千次。"], [4])
+    shot = shots[0]
+    _select_image(db, shot)
+
+    created = vs.create_job(db, shot.id, "推镜", "模糊", None, 512, 288, None, 8, 8)
+
+    assert created["duration_source"] == vs.DURATION_SOURCE_SCRIPT
+    assert created["duration"] == 4.0
+    assert created["duration_synced"] is False
+    reason = created["duration_skipped_reason"] or ""
+    assert "还没有定稿配音" in reason
+    # 既有契约不能被覆盖：voice_notice 仍是体检提示
+    assert "还没有配音" in (created["voice_notice"] or "")
+    # 「为什么没按配音定长」必须另有出口，两条信息都不能丢
+    assert created["voice_duration_notice"] == reason
+
+
+def test_create_job_uses_explicit_request_when_voice_missing(db_session):
+    """作者显式请求秒数且无配音：来源标 request，并说明没有实测时长。"""
+    from app.services import video_generation_service as vs
+
+    db = db_session
+    _, _, shots = _make_episode(db, ["林昭：这条街我走过一千次。"], [4])
+    shot = shots[0]
+    _select_image(db, shot)
+
+    created = vs.create_job(db, shot.id, "推镜", "模糊", None, 512, 288, 5, 8, 8)
+    assert created["duration_source"] == vs.DURATION_SOURCE_REQUEST
+    assert created["duration"] == 5.0
+    assert "请求的 5.00 秒" in (created["duration_skipped_reason"] or "")
+
+
+def test_create_job_rejects_shot_without_any_duration_source(db_session):
+    """既无配音实测时长、剧本时长也空 → 409，绝不猜默认 3 秒。"""
+    from fastapi import HTTPException
+
+    from app.services import video_generation_service as vs
+
+    db = db_session
+    _, _, shots = _make_episode(db, ["林昭：这条街我走过一千次。"], [0])
+    shot = shots[0]
+    _select_image(db, shot)
+
+    with pytest.raises(HTTPException) as excinfo:
+        vs.create_job(db, shot.id, "推镜", "模糊", None, 512, 288, None, 8, 8)
+    assert excinfo.value.status_code == 409
+    assert "无法确定视频长度" in excinfo.value.detail
+    # 失败时不得留下任何任务
+    assert db.query(GenerationJob).filter(
+        GenerationJob.target_type == "video"
+    ).count() == 0
+
+
+def test_silent_shot_with_script_duration_is_not_an_error(db_session):
+    """无台词镜头（本就无需配音）按剧本时长定长，不应报错。"""
+    from app.services import video_generation_service as vs
+
+    db = db_session
+    _, _, shots = _make_episode(db, [None], [5])
+    shot = shots[0]
+    _select_image(db, shot)
+
+    created = vs.create_job(db, shot.id, "推镜", "模糊", None, 512, 288, None, 8, 8)
+    assert created["duration_source"] == vs.DURATION_SOURCE_SCRIPT
+    assert created["duration"] == 5.0
+    assert "没有台词" in (created["duration_skipped_reason"] or "")
+
+
+def test_episode_videos_reports_duration_sync_state(db_session):
+    """整集面板：同步前逐镜标注 needs_duration_sync，同步后归零。"""
+    from app.services import video_generation_service as vs
+
+    db = db_session
+    _, episode, shots = _make_episode(
+        db, ["林昭：这条街我走过一千次。", "林昭：我不信命。"], [4, 4]
+    )
+    _generate_voice(db, shots[0].id, MeasuredVoiceProvider(seconds=2.45))
+    db.expire_all()
+
+    body = vs.episode_videos(db, episode.id)
+    by_index = {row["shot_index"]: row for row in body["shots"]}
+
+    pending = by_index[1]
+    assert pending["voice_duration"] == pytest.approx(2.45, abs=1e-3)
+    assert pending["suggested_shot_duration"] == 3
+    assert pending["needs_duration_sync"] is True
+    assert pending["duration_source"] == vs.DURATION_SOURCE_VOICE
+    assert "同步时长" in (pending["duration_sync_notice"] or "")
+
+    # 第 2 镜没有配音：不得凭空给出建议时长，也不得报「待同步」
+    empty = by_index[2]
+    assert empty["suggested_shot_duration"] is None
+    assert empty["needs_duration_sync"] is False
+    assert empty["duration_sync_notice"] is None
+
+    svc.sync_shot_duration(db, shots[0].id, dry_run=False)
+    db.expire_all()
+    after = {row["shot_index"]: row for row in vs.episode_videos(db, episode.id)["shots"]}
+    assert after[1]["needs_duration_sync"] is False
+    assert after[1]["duration_sync_notice"] is None
+
+
+def test_create_jobs_for_episode_summarises_duration_sync(db_session):
+    """整集建任务：逐镜说明哪些按配音实测定长、哪些降级及原因。"""
+    from app.services import video_generation_service as vs
+
+    db = db_session
+    _, episode, shots = _make_episode(
+        db, ["林昭：这条街我走过一千次。", "林昭：我不信命。"], [4, 4]
+    )
+    for shot in shots:
+        _select_image(db, shot)
+    _generate_voice(db, shots[0].id, MeasuredVoiceProvider(seconds=2.45))
+    db.expire_all()
+
+    body = vs.create_jobs_for_episode(
+        db, episode.id, motion_prompt="推镜", negative_prompt="模糊",
+        seed=None, width=512, height=288, duration=None, fps=8, steps=8,
+    )
+    assert len(body["created"]) == 2
+    assert body["duration_synced_shot_ids"] == [shots[0].id]
+    assert body["duration_synced_count"] == 1
+    assert body["duration_unsynced_shot_count"] == 1
+    assert "还没有定稿配音" in body["duration_unsynced_reasons"][0]
+
+    db.expire_all()
+    assert db.get(Shot, shots[0].id).duration == 3
+    assert db.get(Shot, shots[1].id).duration == 4  # 无配音 → 原样保留剧本时长
+
+
+def test_video_run_job_rejects_snapshot_without_duration(db_session):
+    """快照缺 duration 时必须失败并给出可操作中文提示，绝不回退默认秒数。"""
+    from app.services import video_generation_service as vs
+
+    db = db_session
+    _, episode, shots = _make_episode(db, ["林昭：这条街我走过一千次。"], [4])
+    shot = shots[0]
+    image = _select_image(db, shot)
+
+    job = GenerationJob(
+        project_id=episode.project_id, episode_id=episode.id, shot_id=shot.id,
+        target_type="video", target_id=shot.id, status="pending", prompt="推镜",
+        negative_prompt="模糊", width=512, height=288, steps=8, seed=1,
+        reference_override=json.dumps({
+            "source_asset_id": image.asset_id, "frames": 25, "fps": 8,
+        }),
+    )
+    db.add(job)
+    db.commit()
+
+    class _Provider:  # pragma: no cover - 不应被调用
+        async def generate(self, *a, **k):  # noqa: D401
+            raise AssertionError("快照校验失败时不得调用 Provider")
+
+    with pytest.raises(RuntimeError) as excinfo:
+        _run(vs.run_job(job.id, _Provider()))
+    assert "缺少冻结时长" in str(excinfo.value)
