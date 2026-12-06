@@ -36,6 +36,14 @@ _FAST_PROFILE_NODES = ("IPAdapterUnifiedLoader", "IPAdapterAdvanced")
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost", "0.0.0.0", ""})
 
 
+def _video_catalog():
+    """惰性取得视频模型档案目录。刻意不在模块顶层 import：``workflow_service``
+    会连带加载 ORM 模型，而 ``providers/`` 不得在导入期引入数据库依赖。"""
+    from app.services import workflow_service
+
+    return workflow_service
+
+
 class ComfyUIProvider(ImageProvider):
     """ComfyUI 图片/视频 Provider，地址与凭据全部来自 ``app.core.config``。
 
@@ -534,11 +542,21 @@ class ComfyUIProvider(ImageProvider):
     def build_video_workflow(
         source_filename: str, prompt: str, negative: str, seed: int,
         width: int, height: int, frames: int, fps: int, steps: int,
+        profile: dict | None = None,
     ) -> dict:
-        """LTX-Video 2B 定稿图动画化，保留原图作为首帧条件。"""
+        """按**模型档案**构建视频工作流：权重 / 编码器 / 编码器 type / 采样器 /
+        步数全部来自 ``profile``（未传则按当前配置解析），骨架里没有写死的模型名。"""
+        if profile is None:
+            profile = _video_catalog().resolve_video_profile()
+        template = profile["workflow_template"]
+        if template != "ltxv_i2v":  # pragma: no cover - 由兼容性校验先行拦截
+            raise RuntimeError(
+                f"暂不支持的视频工作流模板：{template}；"
+                "请在 workflow_service.VIDEO_WORKFLOW_TEMPLATES 中实现后再切换"
+            )
         return {
-            "1": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": "ltxv-2b-0.9.8-distilled-fp8.safetensors"}},
-            "2": {"class_type": "CLIPLoader", "inputs": {"clip_name": "t5xxl_fp8_e4m3fn_scaled.safetensors", "type": "ltxv", "device": "default"}},
+            "1": {"class_type": profile["model_loader"], "inputs": {profile["model_input"]: profile["model_name"]}},
+            "2": {"class_type": "CLIPLoader", "inputs": {"clip_name": profile["clip_name"], "type": profile["clip_type"], "device": "default"}},
             "3": {"class_type": "LoadImage", "inputs": {"image": source_filename}},
             "4": {"class_type": "LTXVPreprocess", "inputs": {"image": ["3", 0], "img_compression": 35}},
             "5": {"class_type": "CLIPTextEncode", "inputs": {"text": prompt, "clip": ["2", 0]}},
@@ -555,7 +573,7 @@ class ComfyUIProvider(ImageProvider):
                 "steps": steps, "max_shift": 2.05, "base_shift": 0.95,
                 "stretch": True, "terminal": 0.1, "latent": ["7", 2],
             }},
-            "10": {"class_type": "KSamplerSelect", "inputs": {"sampler_name": "euler"}},
+            "10": {"class_type": "KSamplerSelect", "inputs": {"sampler_name": profile["sampler"]}},
             "11": {"class_type": "SamplerCustom", "inputs": {
                 "model": ["1", 0], "add_noise": True, "noise_seed": seed, "cfg": 1.0,
                 "positive": ["8", 0], "negative": ["8", 1], "sampler": ["10", 0],
@@ -570,11 +588,75 @@ class ComfyUIProvider(ImageProvider):
             }},
         }
 
+    async def verify_video_profile(
+        self, client: httpx.AsyncClient, profile: dict,
+    ) -> dict:
+        """构建工作流**之前**做节点与模型兼容检查，顺序刻意如此：
+        1. 先查档案自身是否自洽（架构/模板/编码器/采样器/步长），配置写错时
+           不必浪费一次远端往返；2. 再查是否缺工作流依赖的节点；
+        3. 最后查是否装了档案指定的权重。任何一项不满足都抛可操作中文错误
+        （说清「装什么 / 改哪个配置」），绝不带着不兼容的工作流去提交。
+        """
+        catalog = _video_catalog()
+        issues = catalog.video_compatibility_issues(profile)
+        if issues:
+            raise RuntimeError(
+                "视频模型配置不兼容：" + "；".join(issues) + "。"
+                "修正配置后重试（本次不会降级到其它模型）"
+            )
+        template = catalog.VIDEO_WORKFLOW_TEMPLATES[profile["workflow_template"]]
+
+        response = await client.get(self.base_url + "/object_info")
+        response.raise_for_status()
+        object_info = response.json()
+        if not isinstance(object_info, dict):
+            raise RuntimeError("ComfyUI 返回了无效的 /object_info 响应，无法校验视频工作流节点")
+        missing_nodes = [node for node in template["nodes"] if node not in object_info]
+        if missing_nodes:
+            raise RuntimeError(
+                f"ComfyUI 缺少 {profile['label']} 所需节点：{', '.join(missing_nodes)}。"
+                "请在 ComfyUI 管理器中安装对应自定义节点（如安装「LTX-Video」与「VideoHelperSuite」）"
+                "后重启 ComfyUI，或改用其它已就绪的视频模型档案"
+            )
+
+        loader = profile["model_loader"]
+        model_input = profile["model_input"]
+        try:
+            options = self._models_from_object_info(object_info, loader)
+        except RuntimeError as exc:
+            raise RuntimeError(
+                f"ComfyUI 未提供 {loader} 的模型清单，无法确认 {profile['model_name']} 是否已安装；"
+                "请确认 ComfyUI 版本支持该节点后重试"
+            ) from exc
+        if profile["model_name"] not in options:
+            raise RuntimeError(
+                f"缺少视频模型 {profile['model_name']}：请在 ComfyUI 的 {loader}.{model_input} "
+                f"目录安装该权重文件，或修改 VIDEO_MODEL_NAME 指向已安装的模型"
+            )
+        clip_options = self._models_from_object_info(object_info, "CLIPLoader")
+        if profile["clip_name"] not in clip_options:
+            raise RuntimeError(
+                f"缺少视频文本编码器 {profile['clip_name']}：请安装到 ComfyUI 的 clip 模型目录，"
+                "或修改 VIDEO_MODEL_CLIP_NAME 指向已安装的编码器"
+            )
+        return object_info
+
     async def generate_video(
         self, source_path: Path, prompt: str, negative_prompt: str, seed: int,
         width: int, height: int, frames: int, fps: int, steps: int,
         progress_callback=None, cancel_callback=None,
+        profile: dict | None = None,
     ) -> bytes:
+        """生成视频。``profile`` 由任务快照冻结，「排队期间改配置」不影响已提交任务；
+        远程模式下 ``ensure_running`` 只探测连通性、绝不拉起本地子进程。"""
+        if profile is None:
+            profile = _video_catalog().resolve_video_profile()
+        catalog = _video_catalog()
+        issues = catalog.video_parameter_issues(
+            profile, steps=steps, fps=fps, width=width, height=height
+        )
+        if issues:
+            raise RuntimeError("视频参数与模型能力不匹配：" + "；".join(issues))
         async with self._keep_alive():
             if not source_path.is_file():
                 raise RuntimeError("定稿分镜图片文件不存在")
@@ -584,30 +666,17 @@ class ComfyUIProvider(ImageProvider):
             if staged_path.resolve() != source_path.resolve():
                 shutil.copy2(source_path, staged_path)
             async with self._client() as client:
+                # 远程模式绝不拉起本地进程：ensure_running 内部按 is_local 分流
                 await self.ensure_running(client)
+                await self.verify_video_profile(client, profile)
                 source_filename = await self._publish_input(client, staged_path, source_filename)
                 workflow = self.build_video_workflow(
                     source_filename, prompt, negative_prompt, seed, width, height,
-                    frames, fps, steps,
+                    frames, fps, steps, profile=profile,
                 )
-                for node, model_type, filename in (
-                    ("CheckpointLoaderSimple", "ckpt_name", "ltxv-2b-0.9.8-distilled-fp8.safetensors"),
-                    ("CLIPLoader", "clip_name", "t5xxl_fp8_e4m3fn_scaled.safetensors"),
-                ):
-                    response = await client.get(self.base_url + f"/object_info/{node}")
-                    response.raise_for_status()
-                    options = self._models_from_object_info(response.json(), node)
-                    if filename not in options:
-                        raise RuntimeError(f"缺少视频模型 {filename}，请安装到对应 ComfyUI 模型目录")
-                object_info = (await client.get(self.base_url + "/object_info")).json()
-                missing_nodes = [
-                    node for node in (
-                        "LTXVImgToVideo", "LTXVConditioning", "LTXVScheduler",
-                        "LTXVPreprocess", "SamplerCustom", "VHS_VideoCombine",
-                    ) if node not in object_info
-                ]
-                if missing_nodes:
-                    raise RuntimeError(f"ComfyUI 缺少 LTX-Video 所需节点：{', '.join(missing_nodes)}")
+                output_node = _video_catalog().VIDEO_WORKFLOW_TEMPLATES[
+                    profile["workflow_template"]
+                ]["output_node"]
                 client_id = uuid.uuid4().hex
                 listener = None
                 socket = None
@@ -627,7 +696,9 @@ class ComfyUIProvider(ImageProvider):
                             if node_type == "CLIPTextEncode":
                                 await progress_callback(4, "正在编码运动提示词")
                             elif node_type == "SamplerCustom":
-                                await progress_callback(12, "模型已就绪，开始视频采样")
+                                await progress_callback(
+                                    12, f"{profile['label']} 已就绪，开始视频采样（{steps} 步）"
+                                )
                             elif node_type == "VAEDecode":
                                 await progress_callback(92, "采样完成，正在解码视频帧")
                             continue
@@ -640,7 +711,7 @@ class ComfyUIProvider(ImageProvider):
 
                 if progress_callback:
                     listener = asyncio.create_task(listen_progress())
-                    await progress_callback(0, "已提交 LTX-Video 工作流")
+                    await progress_callback(0, f"已提交 {profile['label']} 工作流")
                 try:
                     response = await client.post(self.base_url + "/prompt", json={"prompt": workflow, "client_id": client_id})
                     if response.is_error:
@@ -660,7 +731,31 @@ class ComfyUIProvider(ImageProvider):
                         entry = history[prompt_id]
                         if entry.get("status", {}).get("status_str") == "error":
                             raise RuntimeError("ComfyUI 视频生成失败：" + json.dumps(entry["status"], ensure_ascii=False)[:1200])
-                        video = entry["outputs"]["13"]["gifs"][0]
+                        # 出片节点缺失或未产出视频时必须给可操作中文错误：直接按下标
+                        # 取值会在「ComfyUI 只出图片 / VHS 未保存输出 / 模板出片节点写错」
+                        # 时抛英文 KeyError('gifs')，作者完全无法定位该改什么。
+                        outputs = entry.get("outputs")
+                        produced = outputs.get(output_node) if isinstance(outputs, dict) else None
+                        if not isinstance(produced, dict):
+                            produced_nodes = (
+                                "、".join(sorted(outputs))
+                                if isinstance(outputs, dict) and outputs else "（无）"
+                            )
+                            raise RuntimeError(
+                                f"ComfyUI 已执行完成，但没有拿到视频输出：期望节点 {output_node} "
+                                f"产出视频，实际有输出的节点：{produced_nodes}。"
+                                "请确认已安装且启用了 VideoHelperSuite、该工作流模板的出片节点正确，"
+                                "并检查 ComfyUI 控制台是否有节点执行告警"
+                            )
+                        video_files = produced.get("gifs") or produced.get("videos") or []
+                        if not video_files:
+                            found_keys = "、".join(sorted(produced)) or "（空）"
+                            raise RuntimeError(
+                                f"ComfyUI 节点 {output_node} 没有产出视频文件（该节点输出：{found_keys}）。"
+                                "请确认 VideoHelperSuite 的合成格式可用（video/h264-mp4）"
+                                "且工作流以视频合成节点收尾后重试"
+                            )
+                        video = video_files[0]
                         result = await client.get(self.base_url + "/view", params={"filename": video["filename"], "subfolder": video.get("subfolder", ""), "type": video["type"]})
                         result.raise_for_status()
                         if progress_callback:

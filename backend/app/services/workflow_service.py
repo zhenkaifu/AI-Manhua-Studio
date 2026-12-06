@@ -1,9 +1,11 @@
 import json
+from copy import deepcopy
 from datetime import datetime, timezone
 
 from fastapi import HTTPException
 from sqlalchemy.orm import Session
 
+from app.core.config import DEFAULT_VIDEO_MODEL_ID, settings
 from app.database.models import (
     ApprovalRecord,
     Asset,
@@ -404,3 +406,287 @@ def dashboard(db: Session) -> list[dict]:
 def revisions(db: Session, state_id: str) -> list[dict]:
     rows = db.query(ProductionRevision).filter(ProductionRevision.state_id == state_id).order_by(ProductionRevision.revision_number.desc()).all()
     return [{"id": r.id, "revision_number": r.revision_number, "content": json.loads(r.content_json), "note": r.note, "created_at": r.created_at} for r in rows]
+
+
+
+# =====================================================================
+# 视频生成模型档案（配置化：换模型 = 改配置，不改业务代码）
+# =====================================================================
+#: 工作流模板 -> 依赖的 ComfyUI 节点；生成前逐项核对，缺节点时说清「装什么」。
+VIDEO_WORKFLOW_TEMPLATES: dict[str, dict] = {
+    "ltxv_i2v": {
+        "label": "LTX-Video 首帧动画化（image -> video）",
+        "architecture": "ltxv",
+        "nodes": (
+            "CheckpointLoaderSimple", "CLIPLoader", "LoadImage", "LTXVPreprocess",
+            "CLIPTextEncode", "LTXVImgToVideo", "LTXVConditioning", "LTXVScheduler",
+            "KSamplerSelect", "SamplerCustom", "VAEDecode", "VHS_VideoCombine",
+        ),
+        "output_node": "13",  # 出片节点：从 history 取视频文件的位置，与工作流同源
+    },
+}
+
+#: 档案 = 「架构 + 权重 + 编码器 + 采样器 + 步长」的组合；能力取决于整套组合，
+#: 只换权重而沿用别的架构的编码器/调度器节点必然报错。默认档案即改造前的链路。
+VIDEO_MODEL_CATALOG: dict[str, dict] = {
+    "ltxv": {
+        "label": "LTX-Video 2B distilled（首帧动画）",
+        "architecture": "ltxv",
+        "model_name": "ltxv-2b-0.9.8-distilled-fp8.safetensors",
+        "model_loader": "CheckpointLoaderSimple",
+        "model_input": "ckpt_name",
+        "clip_name": "t5xxl_fp8_e4m3fn_scaled.safetensors",
+        "clip_type": "ltxv",
+        "workflow_template": "ltxv_i2v",
+        "sampler": "euler",
+        "steps": 8,
+        "frame_step": 8,
+        "min_steps": 1,
+        "max_steps": 24,
+        "fps_range": (4, 16),
+        "size_range": (256, 768),
+        "supported_samplers": ("euler", "uni_pc", "dpmpp_2m"),
+    },
+}
+
+#: 架构 -> 合法编码器 type / 可接受的工作流模板（不匹配 = 节点类型全不对）。
+_ARCHITECTURE_CLIP_TYPES: dict[str, tuple[str, ...]] = {"ltxv": ("ltxv",)}
+_ARCHITECTURE_TEMPLATES: dict[str, tuple[str, ...]] = {"ltxv": ("ltxv_i2v",)}
+
+#: 加载节点 -> 权重清单输入字段。预检按 model_input 取清单、工作流按同一对字段
+#: 装权重，错配会「预检通过、提交后英文堆栈」，必须前置拦截。
+_LOADER_MODEL_INPUTS: dict[str, str] = {
+    "CheckpointLoaderSimple": "ckpt_name",
+    "UNETLoader": "unet_name",
+    "UnetLoaderGGUF": "unet_name",
+}
+
+#: 档案必备字段 -> 允许类型（``bool`` 是 ``int`` 子类，校验时显式排除）。
+_PROFILE_FIELDS: dict[str, tuple[type, ...]] = {
+    "label": (str,), "architecture": (str,), "model_name": (str,),
+    "model_loader": (str,), "model_input": (str,), "clip_name": (str,),
+    "clip_type": (str,), "workflow_template": (str,), "sampler": (str,),
+    "steps": (int,), "frame_step": (int,), "min_steps": (int,), "max_steps": (int,),
+    "fps_range": (tuple, list), "size_range": (tuple, list),
+    "supported_samplers": (tuple, list),
+}
+_RANGE_FIELDS = ("fps_range", "size_range")
+
+
+def video_model_options() -> list[dict]:
+    """可选档案列表（供设置页/错误提示展示）。一律 ``.get`` 兜底：本函数也会被
+    「未知档案」错误路径调用，按下标取会让报错信息本身再炸一次 KeyError。"""
+    return [
+        {
+            "id": model_id,
+            "label": p.get("label") or model_id,
+            "architecture": p.get("architecture") or "",
+            "model_name": p.get("model_name") or "",
+            "clip_name": p.get("clip_name") or "",
+            "clip_type": p.get("clip_type") or "",
+            "workflow_template": p.get("workflow_template") or "",
+            "sampler": p.get("sampler") or "",
+            "default_steps": p.get("steps") or 0,
+            "frame_step": p.get("frame_step") or 0,
+        }
+        for model_id, p in VIDEO_MODEL_CATALOG.items()
+    ]
+
+
+def video_profile_field_issues(profile: dict) -> list[str]:
+    """档案字段是否**齐全且类型正确**：结构不全时返回中文说明而不是抛 ``KeyError``
+    （作者看不懂英文 500，也定位不到该改什么）。建任务前与提交前都要用。"""
+    if not isinstance(profile, dict):
+        return ["视频模型档案必须是字典结构；请检查 VIDEO_MODEL_CATALOG 或任务快照中的模型档案"]
+    issues: list[str] = []
+    missing = [name for name in _PROFILE_FIELDS if name not in profile]
+    if missing:
+        issues.append(
+            "档案缺少字段：" + "、".join(missing)
+            + "。请在 workflow_service.VIDEO_MODEL_CATALOG 中补齐该档案后重试"
+        )
+    for name, expected in _PROFILE_FIELDS.items():
+        if name not in profile:
+            continue
+        value = profile[name]
+        if isinstance(value, bool) or not isinstance(value, expected):
+            wanted = " / ".join(sorted({item.__name__ for item in expected}))
+            issues.append(f"档案字段 {name} 的类型应为 {wanted}，当前为 {type(value).__name__}")
+    for name in _RANGE_FIELDS:
+        value = profile.get(name)
+        if isinstance(value, (tuple, list)) and len(value) != 2:
+            issues.append(f"档案字段 {name} 必须是「下限, 上限」两个数，当前为 {value!r}")
+    samplers = profile.get("supported_samplers")
+    if isinstance(samplers, (tuple, list)) and not samplers:
+        issues.append("档案字段 supported_samplers 不能为空；请登记该模型验证过的采样器")
+    return issues
+
+
+def resolve_video_profile(overrides: dict | None = None) -> dict:
+    """合并「档案默认值 + 配置覆盖」成可冻结的档案（overrides > settings > 档案）。
+
+    未知档案 id 直接抛可操作中文错误并列出可选项，绝不默默退回默认模型——
+    作者以为换成 Wan、成片却是 LTX，属于最坏的静默降级。
+    """
+    overrides = dict(overrides or {})
+    model_id = (overrides.get("model_id") or settings.video_model_id or DEFAULT_VIDEO_MODEL_ID).strip()
+    profile = VIDEO_MODEL_CATALOG.get(model_id)
+    if profile is None:
+        available = "、".join(f"{i['id']}（{i['label']}）" for i in video_model_options())
+        raise HTTPException(
+            status_code=400,
+            detail=f"未知的视频模型档案：{model_id}。可选：{available}。"
+            "请修改 VIDEO_MODEL_ID，或在 workflow_service.VIDEO_MODEL_CATALOG 注册新档案",
+        )
+    # 结构校验必须早于字段读取，否则漏字段只会变成英文 KeyError 500。
+    field_issues = video_profile_field_issues(profile)
+    if field_issues:
+        raise HTTPException(
+            status_code=400,
+            detail=f"视频模型档案 {model_id} 定义不完整或类型错误：" + "；".join(field_issues)
+            + "。修正登记后重试",
+        )
+
+    def pick(key: str, setting: str) -> str:
+        return str(overrides.get(key) or getattr(settings, setting, "") or profile[key])
+
+    resolved = {
+        "model_id": model_id,
+        "label": profile["label"],
+        "architecture": profile["architecture"],
+        "model_name": pick("model_name", "video_model_name"),
+        "model_loader": profile["model_loader"],
+        "model_input": profile["model_input"],
+        "clip_name": pick("clip_name", "video_clip_name"),
+        "clip_type": pick("clip_type", "video_clip_type"),
+        "workflow_template": pick("workflow_template", "video_workflow_template"),
+        "sampler": pick("sampler", "video_sampler"),
+        "steps": int(overrides.get("steps") or settings.video_steps or profile["steps"]),
+        "frame_step": int(overrides.get("frame_step") or settings.video_frame_step or profile["frame_step"]),
+        "min_steps": profile["min_steps"],
+        "max_steps": profile["max_steps"],
+        "fps_range": profile["fps_range"],
+        "size_range": profile["size_range"],
+        "supported_samplers": profile["supported_samplers"],
+    }
+    # 「模型版本」= 决定成片外观的全部要素的可读摘要，冻结进任务快照。
+    resolved["model_version"] = (
+        f"{resolved['model_id']}/{resolved['architecture']}:{resolved['model_name']}"
+        f"@{resolved['clip_name']}+{resolved['clip_type']}"
+        f"|{resolved['workflow_template']}|{resolved['sampler']}|{resolved['steps']}step"
+    )
+    return resolved
+
+
+def video_parameter_issues(profile: dict, *, steps: int, fps: int, width: int, height: int) -> list[str]:
+    """核对参数与模型能力。任何一条都**不**自动修正，只返回中文说明，避免
+    「作者要 20 步、实际跑 8 步」的静默截断（项目红线禁止）。"""
+    # 结构性问题优先返回：能力校验按下标取区间/上限，快照残缺时会抛 KeyError。
+    issues: list[str] = video_profile_field_issues(profile)
+    if issues:
+        return issues
+    if steps > profile["max_steps"]:
+        issues.append(
+            f"{profile['label']} 最多支持 {profile['max_steps']} 步，本次请求 {steps} 步；"
+            f"请把步数调到 {profile['min_steps']}–{profile['max_steps']}"
+        )
+    if steps < profile["min_steps"]:
+        issues.append(
+            f"{profile['label']} 至少需要 {profile['min_steps']} 步，本次请求 {steps} 步；"
+            "步数过低会得到全噪声或静止画面"
+        )
+    low, high = profile["fps_range"]
+    if not low <= fps <= high:
+        issues.append(f"{profile['label']} 支持的帧率范围是 {low}–{high} fps，本次为 {fps} fps")
+    size_low, size_high = profile["size_range"]
+    for name, value in (("宽度", width), ("高度", height)):
+        if not size_low <= value <= size_high:
+            issues.append(
+                f"{profile['label']} 支持的{name}范围是 {size_low}–{size_high} px，本次为 {value} px"
+            )
+    return issues
+
+
+def video_compatibility_issues(profile: dict) -> list[str]:
+    """检查档案自身的架构 / 模板 / 编码器 / 采样器是否互相兼容——「配置被改错」
+    的唯一拦截点：架构与模板不匹配时节点类型全不对，提交只会拿到英文堆栈。"""
+    issues: list[str] = video_profile_field_issues(profile)
+    if issues:
+        return issues
+    architecture, template = profile["architecture"], profile["workflow_template"]
+
+    allowed_templates = _ARCHITECTURE_TEMPLATES.get(architecture, ())
+    if template not in VIDEO_WORKFLOW_TEMPLATES:
+        known = "、".join(VIDEO_WORKFLOW_TEMPLATES) or "（无）"
+        issues.append(f"未知的视频工作流模板：{template}。可选：{known}。请修改 VIDEO_MODEL_WORKFLOW_TEMPLATE")
+    elif template not in allowed_templates:
+        allowed = "、".join(allowed_templates) or "（无）"
+        issues.append(
+            f"工作流模板 {template} 与模型架构 {architecture} 不匹配；"
+            f"{architecture} 架构只能使用：{allowed}"
+        )
+
+    allowed_clip_types = _ARCHITECTURE_CLIP_TYPES.get(architecture, ())
+    if allowed_clip_types and profile["clip_type"] not in allowed_clip_types:
+        issues.append(
+            f"文本编码器 type={profile['clip_type']} 与模型架构 {architecture} 不匹配；"
+            f"该架构要求 CLIPLoader.type 为：{'、'.join(allowed_clip_types)}"
+            "（请修改 VIDEO_MODEL_CLIP_TYPE）"
+        )
+
+    if profile["sampler"] not in profile["supported_samplers"]:
+        issues.append(
+            f"采样器 {profile['sampler']} 未经该模型档案验证；{profile['label']} 支持："
+            f"{'、'.join(profile['supported_samplers'])}（请修改 VIDEO_MODEL_SAMPLER）"
+        )
+
+    if profile["frame_step"] < 1:
+        issues.append(
+            f"帧数量化步长 {profile['frame_step']} 无效（必须为正整数，请修改 VIDEO_MODEL_FRAME_STEP）"
+        )
+
+    loader = profile["model_loader"]
+    expected_input = _LOADER_MODEL_INPUTS.get(loader)
+    if expected_input is None:
+        issues.append(
+            f"未知的视频模型加载节点：{loader}。可选：{'、'.join(_LOADER_MODEL_INPUTS) or '（无）'}。"
+            "请在 workflow_service.VIDEO_MODEL_CATALOG 中登记该加载节点后重试"
+        )
+    elif profile["model_input"] != expected_input:
+        issues.append(
+            f"模型加载节点 {loader} 的权重输入字段应为 {expected_input}，"
+            f"当前配置为 {profile['model_input']}；"
+            "两者不一致会导致预检与实际装载查的不是同一个模型清单"
+        )
+    return issues
+
+
+def plan_video_frames(duration: float, fps: int, frame_step: int) -> dict:
+    """秒数 -> 模型可接受的帧数（``frame_step * n + 1``）与**真实**时长。
+
+    步长由档案给出（LTX 为 8），不再写死在业务代码里；真实时长一并返回，
+    避免界面报一个数、成片却是另一个数。
+    """
+    if frame_step < 1:
+        raise HTTPException(
+            status_code=400,
+            detail=f"帧数量化步长无效：{frame_step}；请把 VIDEO_MODEL_FRAME_STEP 设为正整数",
+        )
+    seconds = float(duration)
+    # 最少一个「1 + step」单元，否则模型拿不到首帧条件所需的最短序列。
+    frames = max(1 + frame_step, frame_step * round((seconds * fps - 1) / frame_step) + 1)
+    return {
+        "frames": frames,
+        "fps": int(fps),
+        "duration": round(seconds, 3),
+        "actual_duration": round(frames / fps, 3),
+        "frame_step": int(frame_step),
+    }
+
+
+def video_profile_snapshot(profile: dict) -> dict:
+    """冻结进任务快照的模型字段（只读副本，建任务后不再受配置变更影响）。"""
+    frozen = deepcopy(dict(profile))
+    for key in ("fps_range", "size_range", "supported_samplers"):
+        frozen[key] = list(profile[key])  # tuple -> list：JSON 可序列化，且不共享可变对象
+    return frozen

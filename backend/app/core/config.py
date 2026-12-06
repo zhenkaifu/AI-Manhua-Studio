@@ -2,7 +2,7 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 from pydantic import AliasChoices, Field, SecretStr
-from pydantic_settings import BaseSettings
+from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from app.core.paths import PROJECT_ROOT
 
@@ -11,6 +11,10 @@ load_dotenv(Path(__file__).resolve().parents[2] / ".env")
 
 #: 本地开发默认值：保持与改造前完全一致，未配置任何环境变量时行为不变
 DEFAULT_COMFYUI_BASE_URL = "http://127.0.0.1:8188"
+
+#: 默认视频模型档案 id（见 ``app.services.workflow_service.VIDEO_MODEL_CATALOG``）。
+#: 保持为 LTX-Video：未配置任何环境变量时行为与改造前完全一致。
+DEFAULT_VIDEO_MODEL_ID = "ltxv"
 
 #: 配音默认声音：中文普通话清朗少年音，适合国漫男主与旁白。
 DEFAULT_TTS_VOICE = "zh-CN-YunxiNeural"
@@ -34,6 +38,14 @@ def _ffmpeg_alias(name: str) -> AliasChoices:
     """整集合成配置同时接受 ``FFMPEG_*`` / ``RENDER_*`` 与 ``MANHUA_`` 前缀写法。"""
     bare = name.replace("FFMPEG_", "RENDER_", 1)
     return AliasChoices(name, f"MANHUA_{name}", bare, f"MANHUA_{bare}")
+
+
+def _video_alias(name: str) -> AliasChoices:
+    """视频模型配置同时接受 ``VIDEO_MODEL_*`` / ``COMFYUI_VIDEO_*`` / ``MANHUA_*``
+    三种写法：``VIDEO_MODEL_*`` 照抄云端 GPU 厂商文档即可，``COMFYUI_VIDEO_*``
+    便于与其它 ComfyUI 变量聚在一起管理。"""
+    prefixed = f"COMFYUI_{name}"
+    return AliasChoices(name, f"MANHUA_{name}", prefixed, f"MANHUA_{prefixed}")
 
 
 class Settings(BaseSettings):
@@ -103,6 +115,26 @@ class Settings(BaseSettings):
         validation_alias=_alias("COMFYUI_JOB_TIMEOUT_SECONDS"),
     )
 
+    # ------------------------------------------- 视频生成模型（换模型 = 改配置）
+    # 架构 / 工作流模板 / 编码器 / 采样器 / 步数必须相互匹配；不匹配时在提交
+    # ComfyUI 之前给出可操作中文错误，绝不静默换模型或截断参数。空值 = 用档案默认值。
+    #: 档案 id（``workflow_service.VIDEO_MODEL_CATALOG`` 的键）。
+    video_model_id: str = Field(default=DEFAULT_VIDEO_MODEL_ID, validation_alias=_video_alias("VIDEO_MODEL_ID"))
+    #: 模型权重文件名（ComfyUI 模型目录下的文件名）。
+    video_model_name: str = Field(default="", validation_alias=_video_alias("VIDEO_MODEL_NAME"))
+    #: 文本编码器权重文件名。
+    video_clip_name: str = Field(default="", validation_alias=_video_alias("VIDEO_MODEL_CLIP_NAME"))
+    #: 编码器类型（``CLIPLoader.type``，如 ``ltxv``）。
+    video_clip_type: str = Field(default="", validation_alias=_video_alias("VIDEO_MODEL_CLIP_TYPE"))
+    #: 工作流模板名（``workflow_service.VIDEO_WORKFLOW_TEMPLATES`` 的键）。
+    video_workflow_template: str = Field(default="", validation_alias=_video_alias("VIDEO_MODEL_WORKFLOW_TEMPLATE"))
+    #: 采样器名（``KSamplerSelect`` 取值，如 ``euler`` / ``uni_pc``）。
+    video_sampler: str = Field(default="", validation_alias=_video_alias("VIDEO_MODEL_SAMPLER"))
+    #: 采样步数；``0`` = 档案默认步数。
+    video_steps: int = Field(default=0, ge=0, le=60, validation_alias=_video_alias("VIDEO_MODEL_STEPS"))
+    #: 帧数量化步长（帧数须满足 ``frames == n * frame_step + 1``）；``0`` = 档案默认值。
+    video_frame_step: int = Field(default=0, ge=0, le=16, validation_alias=_video_alias("VIDEO_MODEL_FRAME_STEP"))
+
     # ------------------------------------------------------------- 配音（TTS）
     # Provider 选择：当前只有 edge-tts。留成配置项，方便以后接云端 TTS
     # 而不改动 services / api 层的调用方式。
@@ -160,8 +192,18 @@ class Settings(BaseSettings):
     #: 片头/片尾黑场淡入淡出时长（秒），0 表示不加。
     ffmpeg_fade_seconds: float = Field(default=0.4, ge=0.0, le=3.0, validation_alias=_ffmpeg_alias("FFMPEG_FADE_SECONDS"))
 
-    class Config:
-        env_prefix = "MANHUA_"
+    model_config = SettingsConfigDict(
+        # 前缀之外的 ``COMFYUI_*`` / ``VIDEO_MODEL_*`` 等裸名变量同样被接受。
+        env_prefix="MANHUA_",
+        # 允许按**字段名**构造 Settings（本仓库的测试与调用方都这样传参）。
+        # 视频模型等字段的 ``validation_alias`` 只列环境变量名，不列字段名；
+        # 不开这个开关时 ``Settings(video_steps=6)`` 会被判定为多余输入。
+        populate_by_name=True,
+        extra="forbid",
+    )
+
+    # 说明：环境变量前缀已并入 ``model_config``（``SettingsConfigDict``），
+    # 不再保留同名 ``Config`` 内部类——两者并存会被 pydantic 直接判为配置冲突。
 
 
 settings = Settings()

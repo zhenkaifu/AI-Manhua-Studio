@@ -16,6 +16,7 @@ from app.database.models import (
     ShotVideo,
     ShotVoice,
 )
+from app.services import workflow_service
 from app.services.episode_service import get_shot
 from app.services.image_generation_service import _job_out
 from app.services.voice_generation_service import (
@@ -34,7 +35,8 @@ DEFAULT_NEGATIVE_PROMPT = (
     "camera movement, zoom, scene change, different character, changed outfit, "
     "changed background, distorted face, extra limbs, morphing, flicker, blurry, low quality, frozen frame"
 )
-VIDEO_MODEL = "checkpoint:ltxv:ltxv-2b-0.9.8-distilled-fp8.safetensors"
+#: 视频模型不再硬编码：由 ``workflow_service.resolve_video_profile()`` 按配置解析，
+#: 并在建任务时把整份档案（含模型版本摘要）冻结进任务快照。见 :func:`video_profile`。
 
 #: 视频时长来源标记：前端据此告诉作者「这个秒数从哪来」，绝不伪造。
 DURATION_SOURCE_VOICE = "voice"      # 来自定稿配音的 ffprobe 实测时长（音画对齐的正确来源）
@@ -164,21 +166,34 @@ def _final_voice(db: Session, shot_id: str) -> ShotVoice | None:
     )
 
 
-def frame_plan(duration: float, fps: int) -> dict:
-    """把秒数换算成 LTX-Video 可接受的帧数（8n+1），并回算真实时长。
-
-    ``frames`` 必须满足 ``frames % 8 == 1``，因此实际输出时长会与请求时长有
-    不到 1/fps 的量化误差；这里把**真实**结果一并返回，前端与快照都用它，
-    避免界面报一个数、成片却是另一个数。
+def video_profile(steps: int | None = None) -> dict:
+    """解析本次生效的视频模型档案并校验自身兼容性。模型名 / 工作流模板 /
+    编码器 / 调度器 / 采样器 / 步数全部来自配置，业务代码里没有写死的模型。
+    配置写错时**建任务阶段**就报可操作中文错误，而不是排队到 worker 才失败。
     """
-    seconds = float(duration)
-    frames = max(9, 8 * round((seconds * fps - 1) / 8) + 1)
-    return {
-        "frames": frames,
-        "fps": int(fps),
-        "duration": round(seconds, 3),
-        "actual_duration": round(frames / fps, 3),
-    }
+    profile = workflow_service.resolve_video_profile(
+        {"steps": steps} if steps is not None else None
+    )
+    issues = workflow_service.video_compatibility_issues(profile)
+    if issues:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "视频模型配置不兼容：" + "；".join(issues) + "。"
+                "请修正 VIDEO_MODEL_* 配置后重试（不会降级到其它模型）"
+            ),
+        )
+    return profile
+
+
+def frame_plan(duration: float, fps: int, frame_step: int = 8) -> dict:
+    """把秒数换算成模型可接受的帧数（``frame_step * n + 1``）并回算真实时长。
+
+    量化步长来自模型档案（LTX 是 8），不再写死；帧数不满足规则时模型会直接
+    报错，因此实际时长与请求时长有不到 1/fps 的量化误差——这里把**真实**结果
+    一并返回，前端与快照都用它，避免界面报一个数、成片却是另一个数。
+    """
+    return workflow_service.plan_video_frames(duration, fps, frame_step)
 
 
 def resolve_video_duration(
@@ -314,8 +329,20 @@ def create_job(
     # 缺失 / 读不出配音时长时这里会给出显式中文原因（或在毫无依据时 409），
     # 绝不静默沿用默认值。
     final_voice = _final_voice(db, shot_id)
+    # 模型档案全部来自配置：不兼容（架构/模板/编码器 type/采样器/步长）在这里报错；
+    # 参数超出模型能力时报中文错误，绝不静默截断步数或改分辨率。
+    profile = video_profile(steps)
+    param_issues = workflow_service.video_parameter_issues(
+        profile, steps=steps, fps=fps, width=width, height=height
+    )
+    if param_issues:
+        raise HTTPException(
+            status_code=400,
+            detail="视频参数与模型能力不匹配：" + "；".join(param_issues)
+            + "。请调整参数后重试（不会自动截断成别的值）",
+        )
     timing = resolve_video_duration(db, shot, final_voice, duration)
-    plan = frame_plan(timing["duration"], fps)
+    plan = frame_plan(timing["duration"], fps, profile["frame_step"])
     config = {
         "character": [], "scene": [], "source_asset_id": selected.asset_id,
         "frames": plan["frames"], "fps": plan["fps"], "duration": plan["duration"],
@@ -337,12 +364,17 @@ def create_job(
             else voice["voice_duration"]
         ),
         "voice_notice": voice["notice"],
+        # 模型版本冻结：排队期间改 .env / 换模型都不会让已提交任务漂移
+        "video_model_id": profile["model_id"],
+        "video_model_version": profile["model_version"],
+        "video_model_profile": workflow_service.video_profile_snapshot(profile),
     }
     job = GenerationJob(
         project_id=episode.project_id, episode_id=episode.id, shot_id=shot.id,
         target_type="video", target_id=shot.id, progress_message="等待视频生成",
         prompt=motion_prompt.strip(), negative_prompt=negative_prompt.strip(),
-        generation_model=VIDEO_MODEL, workflow_name="ltxv_i2v", variations=1,
+        generation_model=f"{profile['model_id']}:{profile['model_name']}",
+        workflow_name=profile["workflow_template"], variations=1,
         seed=seed if seed is not None else random.randint(0, 2**31 - 1),
         width=width, height=height, steps=steps, upscale=1,
         reference_override=json.dumps(config),
@@ -375,6 +407,11 @@ def create_job(
         "duration_synced": timing["synced"],
         "shot_duration": db.get(Shot, shot_id).duration,
         "script_duration": timing["script_duration"],
+        # 本次冻结的视频模型（前端可直接展示「用哪个模型 / 步数」）
+        "video_model_id": profile["model_id"],
+        "video_model_label": profile["label"],
+        "video_model_version": profile["model_version"],
+        "video_workflow_template": profile["workflow_template"],
     }
 
 
@@ -433,6 +470,10 @@ def _video_out(db: Session, video: ShotVideo) -> dict:
         "voice_duration": config.get("voice_duration"),
         "seed": job.seed if job else None, "steps": job.steps if job else None,
         "motion_prompt": job.prompt if job else None,
+        # 这一版视频由哪个模型 / 工作流产出（快照冻结，事后可回溯）
+        "video_model_id": config.get("video_model_id"),
+        "video_model_version": config.get("video_model_version"),
+        "workflow_name": job.workflow_name if job else None,
     }
 
 
@@ -567,6 +608,39 @@ def _frozen_frame_plan(config: dict) -> tuple[int, int, float]:
     return frames, fps, round(actual, 3)
 
 
+def _frozen_video_profile(config: dict, generation_model: str | None = None) -> dict:
+    """从快照取回冻结的视频模型档案。只有「改造前创建、排队跨过升级」的任务才
+    可能没有该字段；此时仅当当前配置的模型名与任务冻结的 ``generation_model``
+    一致才允许续跑，否则报可操作中文错误——绝不因为缺字段就换模型出片。
+    """
+    frozen = config.get("video_model_profile")
+    if isinstance(frozen, dict) and frozen.get("model_id"):
+        profile = dict(frozen)
+        # 快照里是 list（JSON），运行期恢复成 tuple 以便与目录定义同形
+        for key in ("fps_range", "size_range", "supported_samplers"):
+            if isinstance(profile.get(key), list):
+                profile[key] = tuple(profile[key])
+        # 残缺快照必须在提交前拦下，否则执行链会以英文 KeyError 收场。
+        field_issues = workflow_service.video_profile_field_issues(profile)
+        if field_issues:
+            raise RuntimeError(
+                f"该视频任务的模型快照不完整（任务创建时的版本记录缺字段）："
+                + "；".join(field_issues)
+                + "。请删除该任务后在视频面板重新生成（新任务会重新冻结完整模型档案）"
+            )
+        return profile
+
+    profile = workflow_service.resolve_video_profile()
+    frozen_name = (generation_model or "").rsplit(":", 1)[-1]
+    if frozen_name and frozen_name != profile["model_name"]:
+        raise RuntimeError(
+            f"该视频任务的快照没有记录模型版本（改造前创建），当前配置的模型是 "
+            f"{profile['model_name']}，与任务冻结的 {frozen_name} 不一致，无法保证成片与预期一致。"
+            "请删除该任务后在视频面板重新生成（新任务会冻结模型版本）"
+        )
+    return profile
+
+
 async def run_job(job_id: str, provider) -> None:
     from app.database.connection import SessionLocal
     db = SessionLocal()
@@ -581,11 +655,13 @@ async def run_job(job_id: str, provider) -> None:
         # 时长只认任务快照里冻结的那个数（排队期间配音/剧本再改也不让任务漂移）；
         # 快照缺失或不自洽时直接报可操作中文错误，绝不回退到别的默认值。
         frames, fps, frozen_duration = _frozen_frame_plan(config)
+        # 模型档案同样只认快照：排队期间换模型 / 改配置不得影响已提交任务。
+        profile = _frozen_video_profile(config, job.generation_model)
         source_path = data_dir() / source.file_path
         job.status = "running"
         job.progress = 0
         job.progress_message = (
-            f"准备 LTX-Video 模型与定稿图片（{frozen_duration:.2f} 秒，"
+            f"准备 {profile['label']} 模型与定稿图片（{frozen_duration:.2f} 秒，"
             f"来源：{DURATION_SOURCE_LABELS.get(config.get('duration_source'), '任务快照')}）"
         )
         job.error_message = None
@@ -612,6 +688,7 @@ async def run_job(job_id: str, provider) -> None:
             seed=job.seed, width=job.width, height=job.height,
             frames=frames, fps=fps, steps=job.steps,
             progress_callback=update_progress, cancel_callback=is_cancelled,
+            profile=profile,
         )
         if is_cancelled():
             return
@@ -632,7 +709,7 @@ async def run_job(job_id: str, provider) -> None:
         job.status = "completed"
         job.progress = 100
         job.progress_message = (
-            f"视频生成完成（{round(frames / fps, 2)} 秒，"
+            f"视频生成完成（{profile['label']}，{round(frames / fps, 2)} 秒，"
             f"来源：{DURATION_SOURCE_LABELS.get(config.get('duration_source'), '任务快照')}）"
         )
         job.completed_at = datetime.now(timezone.utc)
