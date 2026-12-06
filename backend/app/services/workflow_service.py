@@ -424,6 +424,28 @@ VIDEO_WORKFLOW_TEMPLATES: dict[str, dict] = {
         ),
         "output_node": "13",  # 出片节点：从 history 取视频文件的位置，与工作流同源
     },
+    # Wan2.1 I2V：UNET + 文本编码器 + 独立 VAE + CLIP Vision 四件套。
+    # 与 LTX 不同，VAE 与视觉编码器是**独立加载节点**，因此档案里必须有
+    # vae_name / clip_vision_name，否则提交后只会得到英文的模型缺失堆栈。
+    "wan21_i2v": {
+        "label": "Wan2.1 图生视频（image -> video，含 CLIP Vision 参考）",
+        "architecture": "wan21",
+        "nodes": (
+            "UNETLoader", "CLIPLoader", "VAELoader", "CLIPVisionLoader", "LoadImage",
+            "CLIPVisionEncode", "CLIPTextEncode", "WanImageToVideo", "KSampler",
+            "VAEDecode", "VHS_VideoCombine",
+        ),
+        "output_node": "12",  # 出片节点：VHS_VideoCombine
+    },
+}
+
+#: 模板 -> 除模型权重外还必须显式登记的附加资产字段。
+#:
+#: Wan2.1 走 ``VAELoader`` / ``CLIPVisionLoader`` 两个独立加载器，只填 UNET 与文本
+#: 编码器时工作流会在「VAE 权重为空」处失败。这里把依赖写成声明式配置，兼容性
+#: 校验据此提前拦下「模板换了、档案没补」的半成品配置。
+_TEMPLATE_REQUIRED_ASSETS: dict[str, tuple[str, ...]] = {
+    "wan21_i2v": ("vae_name", "clip_vision_name"),
 }
 
 #: 档案 = 「架构 + 权重 + 编码器 + 采样器 + 步长」的组合；能力取决于整套组合，
@@ -447,11 +469,40 @@ VIDEO_MODEL_CATALOG: dict[str, dict] = {
         "size_range": (256, 768),
         "supported_samplers": ("euler", "uni_pc", "dpmpp_2m"),
     },
+    # 云端高画质档用的 Wan2.1 I2V：架构 wan21、编码器 type=wan、uni_pc 20 步、
+    # 帧数量化步长 4、1080p 级别的画面尺寸与 8–24fps。VAE / CLIP Vision 是
+    # 独立加载节点，权重名一并登记，避免「档案 + 模板」半套配置。
+    "wan21": {
+        "label": "Wan2.1 I2V 14B（图生视频，uni_pc 20 步）",
+        "architecture": "wan21",
+        "model_name": "wan2.1_i2v_480p_14B_fp8_e4m3fn.safetensors",
+        "model_loader": "UNETLoader",
+        "model_input": "unet_name",
+        "clip_name": "umt5_xxl_fp8_e4m3fn_scaled.safetensors",
+        "clip_type": "wan",
+        "vae_name": "wan_2.1_vae.safetensors",
+        "clip_vision_name": "clip_vision_h.safetensors",
+        "workflow_template": "wan21_i2v",
+        "sampler": "uni_pc",
+        "steps": 20,
+        "frame_step": 4,
+        "min_steps": 4,
+        "max_steps": 40,
+        "fps_range": (8, 24),
+        "size_range": (480, 1280),
+        "supported_samplers": ("uni_pc", "euler", "dpmpp_2m"),
+    },
 }
 
 #: 架构 -> 合法编码器 type / 可接受的工作流模板（不匹配 = 节点类型全不对）。
-_ARCHITECTURE_CLIP_TYPES: dict[str, tuple[str, ...]] = {"ltxv": ("ltxv",)}
-_ARCHITECTURE_TEMPLATES: dict[str, tuple[str, ...]] = {"ltxv": ("ltxv_i2v",)}
+_ARCHITECTURE_CLIP_TYPES: dict[str, tuple[str, ...]] = {
+    "ltxv": ("ltxv",),
+    "wan21": ("wan",),  # Wan2.1 的文本编码器是 UMT5，CLIPLoader.type 必须是 wan
+}
+_ARCHITECTURE_TEMPLATES: dict[str, tuple[str, ...]] = {
+    "ltxv": ("ltxv_i2v",),
+    "wan21": ("wan21_i2v",),
+}
 
 #: 加载节点 -> 权重清单输入字段。预检按 model_input 取清单、工作流按同一对字段
 #: 装权重，错配会「预检通过、提交后英文堆栈」，必须前置拦截。
@@ -472,6 +523,10 @@ _PROFILE_FIELDS: dict[str, tuple[type, ...]] = {
 }
 _RANGE_FIELDS = ("fps_range", "size_range")
 
+#: 档案里的**可选**资产字段（独立 VAE / CLIP Vision 权重）。只在模板确实用到时
+#: 才必须非空；空值绝不静默当成「用默认权重」交给 ComfyUI。
+_OPTIONAL_ASSET_FIELDS: tuple[str, ...] = ("vae_name", "clip_vision_name")
+
 
 def video_model_options() -> list[dict]:
     """可选档案列表（供设置页/错误提示展示）。一律 ``.get`` 兜底：本函数也会被
@@ -488,6 +543,9 @@ def video_model_options() -> list[dict]:
             "sampler": p.get("sampler") or "",
             "default_steps": p.get("steps") or 0,
             "frame_step": p.get("frame_step") or 0,
+            # 可选资产：独立 VAE / CLIP Vision 加载器用的权重，没有就返回空串
+            "vae_name": p.get("vae_name") or "",
+            "clip_vision_name": p.get("clip_vision_name") or "",
         }
         for model_id, p in VIDEO_MODEL_CATALOG.items()
     ]
@@ -569,11 +627,28 @@ def resolve_video_profile(overrides: dict | None = None) -> dict:
         "size_range": profile["size_range"],
         "supported_samplers": profile["supported_samplers"],
     }
+    # 可选资产（独立 VAE / CLIP Vision 权重）：overrides > settings > 档案。
+    # 三处都没有就保持「不存在」，由兼容性校验按模板要求决定是否拦下——
+    # 绝不用 ComfyUI 的默认权重顶替（那是最隐蔽的静默降级）。
+    for key, setting in (
+        ("vae_name", "video_vae_name"),
+        ("clip_vision_name", "video_clip_vision_name"),
+    ):
+        value = str(
+            overrides.get(key) or getattr(settings, setting, "") or profile.get(key) or ""
+        ).strip()
+        if value:
+            resolved[key] = value
     # 「模型版本」= 决定成片外观的全部要素的可读摘要，冻结进任务快照。
+    # 独立 VAE / CLIP Vision 权重同样影响成片外观，登记了就必须出现在摘要里，
+    # 否则「换了 VAE 但版本号不变」会让成片无法回溯。
     resolved["model_version"] = (
         f"{resolved['model_id']}/{resolved['architecture']}:{resolved['model_name']}"
         f"@{resolved['clip_name']}+{resolved['clip_type']}"
-        f"|{resolved['workflow_template']}|{resolved['sampler']}|{resolved['steps']}step"
+        + "".join(
+            f"+{key}={resolved[key]}" for key in _OPTIONAL_ASSET_FIELDS if resolved.get(key)
+        )
+        + f"|{resolved['workflow_template']}|{resolved['sampler']}|{resolved['steps']}step"
     )
     return resolved
 
@@ -644,6 +719,20 @@ def video_compatibility_issues(profile: dict) -> list[str]:
         issues.append(
             f"帧数量化步长 {profile['frame_step']} 无效（必须为正整数，请修改 VIDEO_MODEL_FRAME_STEP）"
         )
+
+    # 模板声明的附加资产（Wan2.1 的独立 VAE / CLIP Vision）：缺省级视为配置错误。
+    # 「留空就用 ComfyUI 默认权重」是被明令禁止的静默降级，必须提前拦下。
+    # 注意：这里**不**比对模板自带的 ``architecture`` 标注。历史上同一套节点骨架
+    # 允许被不同架构复用（例如用 ltxv_i2v 骨架验证新档案），权威映射是
+    # ``_ARCHITECTURE_TEMPLATES``，模板上的 architecture 仅作展示用途。
+    for asset in _TEMPLATE_REQUIRED_ASSETS.get(template, ()):
+        value = profile.get(asset)
+        if not isinstance(value, str) or not value.strip():
+            label = {"vae_name": "VAE 权重", "clip_vision_name": "CLIP Vision 权重"}.get(asset, asset)
+            issues.append(
+                f"工作流模板 {template} 需要 {label}，但档案 {profile.get('model_id') or profile['label']} "
+                f"没有登记 {asset}；请在 VIDEO_MODEL_CATALOG 补齐该字段（留空不等于用默认权重）"
+            )
 
     loader = profile["model_loader"]
     expected_input = _LOADER_MODEL_INPUTS.get(loader)

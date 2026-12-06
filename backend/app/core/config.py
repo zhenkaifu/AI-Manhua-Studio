@@ -16,6 +16,16 @@ DEFAULT_COMFYUI_BASE_URL = "http://127.0.0.1:8188"
 #: 保持为 LTX-Video：未配置任何环境变量时行为与改造前完全一致。
 DEFAULT_VIDEO_MODEL_ID = "ltxv"
 
+#: 默认「成套算力/模型 Profile」名（见 ``app.core.profiles.PROFILE_CATALOG``）。
+#: 默认 local_dev：SD1.5 LCM＋IPAdapter + LTX-Video + 720p/30fps，与改造前一致；
+#: 严禁把默认链路改回 Z-Image-Turbo + TextEncodeZImageOmni。
+DEFAULT_PROFILE_NAME = "local_dev"
+
+#: 默认图像模型档案 id，与 ``image_generation_service.DEFAULT_IMAGE_MODEL`` 同值。
+#: 这里刻意复制常量而**不**反向 import services：``config`` 是最底层依赖，
+#: 反向 import 会形成 ``config -> services -> config`` 的循环导入。
+DEFAULT_IMAGE_MODEL_ID = "fast:sd15:AOM3A1_orangemixs.safetensors"
+
 #: 配音默认声音：中文普通话清朗少年音，适合国漫男主与旁白。
 DEFAULT_TTS_VOICE = "zh-CN-YunxiNeural"
 
@@ -78,6 +88,20 @@ class Settings(BaseSettings):
         "audio/x-m4a",
     )
 
+    # ------------------------------------------- 成套算力/模型 Profile（整套切换）
+    # 本地轻量档与云端高画质档共用同一套流水线：只切换这里的一个名字，图片模型、
+    # 视频模型、分辨率、帧率、LLM 全部成套生效。运行期只读，绝不静默回退默认档。
+    #: 名称（``app.core.profiles.PROFILE_CATALOG`` 的键）。未知名字报中文 400。
+    profile_name: str = Field(
+        default=DEFAULT_PROFILE_NAME,
+        validation_alias=AliasChoices("PROFILE_NAME", "MANHUA_PROFILE_NAME"),
+    )
+    #: 图像模型档案 id（``available_models()`` 的 ``id``，如 ``fast:sd15:xxx``）。
+    image_model: str = Field(
+        default=DEFAULT_IMAGE_MODEL_ID,
+        validation_alias=AliasChoices("IMAGE_MODEL", "MANHUA_IMAGE_MODEL"),
+    )
+
     # ------------------------------------------------------------ ComfyUI 地址
     # 本地 ComfyUI 与云端 GPU ComfyUI 走同一套 Provider，只靠这里切换地址。
     comfyui_base_url: str = Field(
@@ -134,6 +158,13 @@ class Settings(BaseSettings):
     video_steps: int = Field(default=0, ge=0, le=60, validation_alias=_video_alias("VIDEO_MODEL_STEPS"))
     #: 帧数量化步长（帧数须满足 ``frames == n * frame_step + 1``）；``0`` = 档案默认值。
     video_frame_step: int = Field(default=0, ge=0, le=16, validation_alias=_video_alias("VIDEO_MODEL_FRAME_STEP"))
+    #: 独立 VAE 权重名（Wan2.1 等多加载器架构用）。留空 = 用档案登记的权重；
+    #: 留空且档案也没登记时，提交前会直接报错，绝不静默套用 ComfyUI 默认权重。
+    video_vae_name: str = Field(default="", validation_alias=_video_alias("VIDEO_MODEL_VAE_NAME"))
+    #: 独立 CLIP Vision 权重名（同上）。留空 = 用档案登记值。
+    video_clip_vision_name: str = Field(
+        default="", validation_alias=_video_alias("VIDEO_MODEL_CLIP_VISION_NAME")
+    )
 
     # ------------------------------------------------------------- 配音（TTS）
     # Provider 选择：当前只有 edge-tts。留成配置项，方便以后接云端 TTS

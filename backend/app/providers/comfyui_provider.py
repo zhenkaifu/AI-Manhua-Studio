@@ -269,6 +269,10 @@ class ComfyUIProvider(ImageProvider):
                 "CLIPLoader": "clip_name",
                 "CheckpointLoaderSimple": "ckpt_name",
                 "LoraLoader": "lora_name",
+                # Wan2.1 的独立 VAE 与 CLIP Vision：同样从 /object_info 的下拉取值，
+                # 只有这样预检才查得到「云端装没装这两份权重」。
+                "VAELoader": "vae_name",
+                "CLIPVisionLoader": "clip_vision_name",
             }[loader]
             models = object_info[loader]["input"]["required"][model_input][0]
         except (KeyError, IndexError, TypeError) as exc:
@@ -539,6 +543,90 @@ class ComfyUIProvider(ImageProvider):
         return workflow
 
     @staticmethod
+    def _build_wan21_i2v_workflow(
+        source_filename: str, prompt: str, negative: str, seed: int,
+        width: int, height: int, frames: int, fps: int, steps: int,
+        profile: dict,
+    ) -> dict:
+        """Wan2.1 图生视频：UNET / 文本编码器 / VAE / CLIP Vision 四件套独立加载。
+
+        与 LTX 链路的差别必须显式体现在图里，不能靠「看起来差不多」：
+            * 模型走 ``UNETLoader.unet_name``，VAE 与视觉编码器分别走
+              ``VAELoader`` / ``CLIPVisionLoader``，各自用档案登记的权重名；
+            * 采样用通用 ``KSampler``（Wan2.1 走 sigmas 归一化后的普通采样），
+              不再复用 LTX 的 ``LTXVScheduler`` / ``SamplerCustom``；
+            * 首帧条件通过 ``WanImageToVideo`` + ``CLIPVisionEncode`` 注入。
+        权重字段缺失时直接报中文错误：留空交给 ComfyUI 会静默加载别的权重，
+        正是「静默降级」红线禁止的行为。
+        """
+        missing = [
+            key for key in ("vae_name", "clip_vision_name")
+            if not str(profile.get(key) or "").strip()
+        ]
+        if missing:
+            raise RuntimeError(
+                "Wan2.1 工作流缺少必要权重：" + "、".join(missing)
+                + "。请在 VIDEO_MODEL_CATALOG 的该档案中补齐 vae_name / clip_vision_name 后重试"
+                "（不会用 ComfyUI 的默认权重顶替）"
+            )
+        return {
+            "1": {
+                "class_type": profile["model_loader"],
+                "inputs": {profile["model_input"]: profile["model_name"]},
+            },
+            "2": {
+                "class_type": "CLIPLoader",
+                "inputs": {
+                    "clip_name": profile["clip_name"],
+                    "type": profile["clip_type"],
+                    "device": "default",
+                },
+            },
+            "3": {"class_type": "VAELoader", "inputs": {"vae_name": profile["vae_name"]}},
+            "4": {
+                "class_type": "CLIPVisionLoader",
+                "inputs": {"clip_vision_name": profile["clip_vision_name"]},
+            },
+            "5": {"class_type": "LoadImage", "inputs": {"image": source_filename}},
+            "6": {
+                "class_type": "CLIPVisionEncode",
+                "inputs": {"clip_vision": ["4", 0], "image": ["5", 0], "crop": "center"},
+            },
+            "7": {"class_type": "CLIPTextEncode", "inputs": {"text": prompt, "clip": ["2", 0]}},
+            "8": {"class_type": "CLIPTextEncode", "inputs": {"text": negative, "clip": ["2", 0]}},
+            "9": {
+                "class_type": "WanImageToVideo",
+                "inputs": {
+                    "positive": ["7", 0], "negative": ["8", 0],
+                    "vae": ["3", 0], "clip_vision_output": ["6", 0],
+                    "start_image": ["5", 0],
+                    "width": width, "height": height,
+                    "length": frames, "batch_size": 1,
+                },
+            },
+            "10": {
+                "class_type": "KSampler",
+                "inputs": {
+                    "model": ["1", 0], "positive": ["9", 0], "negative": ["9", 1],
+                    "latent_image": ["9", 2], "seed": seed, "steps": steps,
+                    "cfg": 6.0, "sampler_name": profile["sampler"], "scheduler": "simple",
+                    "denoise": 1.0,
+                },
+            },
+            "11": {"class_type": "VAEDecode", "inputs": {"samples": ["10", 0], "vae": ["3", 0]}},
+            "12": {
+                "class_type": "VHS_VideoCombine",
+                "inputs": {
+                    "images": ["11", 0], "frame_rate": fps, "loop_count": 0,
+                    "filename_prefix": "AI_Manhua/storyboard_motion_wan21",
+                    "format": "video/h264-mp4", "pingpong": False, "save_output": True,
+                    "pix_fmt": "yuv420p", "crf": 19, "save_metadata": False,
+                    "trim_to_audio": False,
+                },
+            },
+        }
+
+    @staticmethod
     def build_video_workflow(
         source_filename: str, prompt: str, negative: str, seed: int,
         width: int, height: int, frames: int, fps: int, steps: int,
@@ -549,6 +637,11 @@ class ComfyUIProvider(ImageProvider):
         if profile is None:
             profile = _video_catalog().resolve_video_profile()
         template = profile["workflow_template"]
+        if template == "wan21_i2v":
+            return ComfyUIProvider._build_wan21_i2v_workflow(
+                source_filename, prompt, negative, seed, width, height,
+                frames, fps, steps, profile,
+            )
         if template != "ltxv_i2v":  # pragma: no cover - 由兼容性校验先行拦截
             raise RuntimeError(
                 f"暂不支持的视频工作流模板：{template}；"
@@ -639,6 +732,28 @@ class ComfyUIProvider(ImageProvider):
                 f"缺少视频文本编码器 {profile['clip_name']}：请安装到 ComfyUI 的 clip 模型目录，"
                 "或修改 VIDEO_MODEL_CLIP_NAME 指向已安装的编码器"
             )
+        # 可选资产（独立 VAE / CLIP Vision）：档案登记了就必须真的装在 ComfyUI 上。
+        # 未登记时**不**在这里放行「用默认权重」，而是由档案兼容性校验提前拦下。
+        for key, loader, env_hint, what in (
+            ("vae_name", "VAELoader", "VIDEO_MODEL_VAE_NAME", "VAE 权重"),
+            ("clip_vision_name", "CLIPVisionLoader", "VIDEO_MODEL_CLIP_VISION_NAME", "CLIP Vision 权重"),
+        ):
+            expected = str(profile.get(key) or "").strip()
+            if not expected:
+                continue
+            try:
+                options = self._models_from_object_info(object_info, loader)
+            except RuntimeError as exc:
+                raise RuntimeError(
+                    f"ComfyUI 未提供 {loader} 的模型清单，无法确认 {expected} 是否已安装；"
+                    f"请确认 ComfyUI 版本支持该节点后重试"
+                ) from exc
+            if expected not in options:
+                raise RuntimeError(
+                    f"缺少 {what} {expected}：请安装到 ComfyUI 的对应模型目录，"
+                    f"或在 VIDEO_MODEL_CATALOG 的该档案里把 {key} 改成已安装的权重"
+                    f"（也可通过 {env_hint} 覆盖）"
+                )
         return object_info
 
     async def generate_video(
@@ -695,7 +810,9 @@ class ComfyUIProvider(ImageProvider):
                             node_type = workflow.get(str(data["node"]), {}).get("class_type")
                             if node_type == "CLIPTextEncode":
                                 await progress_callback(4, "正在编码运动提示词")
-                            elif node_type == "SamplerCustom":
+                            elif node_type in ("SamplerCustom", "KSampler"):
+                                # Wan2.1 用通用 KSampler、LTX 用 SamplerCustom：
+                                # 两者的「开始采样」进度语义相同，统一在这里推进度。
                                 await progress_callback(
                                     12, f"{profile['label']} 已就绪，开始视频采样（{steps} 步）"
                                 )
