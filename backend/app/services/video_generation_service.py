@@ -6,7 +6,6 @@ from datetime import datetime, timezone
 from fastapi import HTTPException
 from sqlalchemy.orm import Session
 
-from app.core.paths import data_dir
 from app.database.models import (
     Asset,
     Episode,
@@ -16,7 +15,7 @@ from app.database.models import (
     ShotVideo,
     ShotVoice,
 )
-from app.services import workflow_service
+from app.services import asset_service, workflow_service
 from app.services.episode_service import get_shot
 from app.services.image_generation_service import _job_out
 from app.services.voice_generation_service import (
@@ -657,7 +656,9 @@ async def run_job(job_id: str, provider) -> None:
         frames, fps, frozen_duration = _frozen_frame_plan(config)
         # 模型档案同样只认快照：排队期间换模型 / 改配置不得影响已提交任务。
         profile = _frozen_video_profile(config, job.generation_model)
-        source_path = data_dir() / source.file_path
+        # 源图路径经存储抽象解析（相对 key 也可），不再硬编码本地路径拼接；
+        # 存在性由 Provider 侧校验，这里不新增前置检查（保持原有行为契约）。
+        source_path = asset_service.media_storage().resolve(source.file_path)
         job.status = "running"
         job.progress = 0
         job.progress_message = (
@@ -693,9 +694,8 @@ async def run_job(job_id: str, provider) -> None:
         if is_cancelled():
             return
         rel_path = f"projects/{job.project_id}/videos/{uuid.uuid4().hex[:12]}.mp4"
-        output_path = data_dir() / rel_path
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-        output_path.write_bytes(content)
+        # 落盘只走存储抽象（自动建目录），相对 key 形态与此前完全一致。
+        output_path = asset_service.media_storage().write_bytes(rel_path, content)
         asset = Asset(
             project_id=job.project_id, asset_type="shot_video", file_path=rel_path,
             mime_type="video/mp4", width=job.width, height=job.height,

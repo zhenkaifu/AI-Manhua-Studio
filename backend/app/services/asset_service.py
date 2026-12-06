@@ -5,6 +5,9 @@
       异常统一抛可操作的中文 ``HTTPException``，由 ``app/api/`` 原样透出；
     * 所有路径必须经 :func:`app.core.paths.data_dir` / :func:`projects_dir`
       取值（**不得** ``import DATA_DIR``），否则测试目录隔离会失效；
+    * **文件读写一律经存储抽象**（:func:`app.core.paths.get_storage`）：本模块
+      是全项目唯一把字节写进磁盘的地方之一，未来换对象存储只替换后端实现，
+      API 与库里的 ``file_path`` 语义（相对 ``data/`` 的 key）保持不变；
     * 文件名一律由服务端生成（``uuid`` + 白名单扩展名），**绝不**使用用户
       原始文件名，并且落盘前用 :func:`safe_media_path` 强制把目标限制在
       ``data/`` 之内，杜绝 ``../`` 目录穿越把文件写到项目外。
@@ -19,7 +22,14 @@ from fastapi import HTTPException, UploadFile
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
-from app.core.paths import data_dir, projects_dir
+from app.core.paths import (
+    SCOPE_MEDIA,
+    TraversalPathError,
+    data_dir,
+    get_storage,
+    join_under,
+    projects_dir,
+)
 from app.database.models import Asset, Character, GenerationJob, Prop, Scene
 
 #: 图片 MIME → 落盘扩展名（白名单，未知类型直接拒绝而不是猜后缀）。
@@ -52,6 +62,25 @@ BGM_ASSET_TYPE = "bgm"
 AUDIO_SUBDIR = "audio"
 
 
+def media_storage():
+    """当前生效的媒体存储后端（``data/`` 作用域）。
+
+    单独包一层是为了让 ``app.services.*`` 不必关心作用域常量，同时给未来
+    「按项目路由到不同后端」留出唯一改动点。
+    """
+    return get_storage(SCOPE_MEDIA)
+
+
+def media_path(*parts: str) -> Path:
+    """把分段相对路径解析成媒体根目录下的真实位置（含越界校验）。"""
+    return media_storage().path(*parts)
+
+
+def media_relative(path: Path | str) -> str:
+    """真实路径 → 库里保存的相对 key（``projects/...``），不含存储细节。"""
+    return media_storage().relative(path)
+
+
 # ------------------------------------------------------------------ 路径安全
 
 
@@ -64,26 +93,10 @@ def safe_media_path(root: Path, *parts: str) -> Path:
         源码）。这里逐段校验并 ``resolve()`` 归一化后比对前缀，越界直接
         返回可操作的中文错误，而不是「先写出去再补救」。
     """
-    base = Path(root).expanduser().resolve()
-    candidate = base
-    for part in parts:
-        text = str(part if part is not None else "").replace("\\", "/")
-        for piece in text.split("/"):
-            if piece in ("", "."):
-                continue
-            if piece == "..":
-                raise HTTPException(
-                    status_code=400,
-                    detail="文件路径不能包含上级目录（..），已拒绝该请求",
-                )
-            candidate = candidate / piece
-    resolved = candidate.resolve()
-    if resolved != base and base not in resolved.parents:
-        raise HTTPException(
-            status_code=400,
-            detail="文件路径超出项目媒体目录，已拒绝该请求",
-        )
-    return resolved
+    try:
+        return join_under(root, *parts)
+    except TraversalPathError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
 
 
 def resolve_asset_file(asset: Asset | None, *, require_exists: bool = True) -> Path | None:
@@ -91,18 +104,18 @@ def resolve_asset_file(asset: Asset | None, *, require_exists: bool = True) -> P
 
     * 相对路径必须是 ``data/`` 之内（防目录穿越 / 绝对路径注入）；
     * ``require_exists=True`` 时文件不存在返回 ``None``（调用方给中文提示），
-      绝不去猜测、也绝不改写库里的记录。
+      绝不去猜测、也绝不改写库里的记录；
+    * 存在性判断同样经存储抽象，迁到对象存储后这里自动变成「对象是否存在」。
     """
     if asset is None or not asset.file_path:
         return None
-    root = data_dir().resolve()
     try:
-        path = safe_media_path(root, asset.file_path)
-    except HTTPException as exc:
+        path = join_under(data_dir(), str(asset.file_path))
+    except TraversalPathError as exc:
         raise HTTPException(
-            status_code=400, detail=f"资产文件路径无效：{exc.detail}"
+            status_code=400, detail=f"资产文件路径无效：{exc}"
         ) from None
-    if require_exists and not path.is_file():
+    if require_exists and not media_storage().exists(path):
         return None
     return path
 
@@ -143,7 +156,7 @@ def _audio_out(a: Asset) -> dict:
     """音频素材的对外结构：在通用字段上补 ``file_size``（读不到就不给）。"""
     data = _serialize(a)
     path = resolve_asset_file(a, require_exists=False)
-    data["file_size"] = path.stat().st_size if path is not None and path.is_file() else None
+    data["file_size"] = media_storage().size(path) if path is not None else None
     data["is_audio"] = is_audio_asset(a)
     return data
 
@@ -176,6 +189,20 @@ def _clean_mime(value: str | None) -> str:
     return (value or "").split(";", 1)[0].strip().lower()
 
 
+def _store_upload(project_id: str, subdir: str, data: bytes, ext: str) -> tuple[str, Path]:
+    """把字节写进 ``data/projects/<project_id>/<subdir>/``，返回 ``(相对 key, 真实路径)``。
+
+    写盘只走存储抽象：``storage.path`` 负责越界校验并建父目录，
+    ``storage.write_bytes`` 负责落盘。相对 key 的形态与重构前完全一致，
+    库里的 ``Asset.file_path`` 语义不变。
+    """
+    storage = media_storage()
+    rel_path = Path("projects") / project_id / subdir / f"{uuid.uuid4().hex[:12]}{ext}"
+    target = storage.path(str(rel_path))
+    storage.write_bytes(target, data)
+    return str(rel_path), target
+
+
 # ------------------------------------------------------------------ 上传落盘
 
 
@@ -199,12 +226,7 @@ async def save_upload(
 
     ext = EXT_BY_MIME[mime]
     # 不使用用户原始文件名，生成安全的唯一名称；路径被强制限制在 projects/ 内
-    abs_dir = safe_media_path(projects_dir(), project_id, subdir)
-    abs_dir.mkdir(parents=True, exist_ok=True)
-    rel_path = Path("projects") / project_id / subdir / f"{uuid.uuid4().hex[:12]}{ext}"
-    target = safe_media_path(data_dir(), str(rel_path))
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_bytes(data)
+    rel_path, _ = _store_upload(project_id, subdir, data, ext)
 
     w, h = _image_size(data, mime)
 
@@ -250,13 +272,8 @@ async def save_audio_upload(
         raise HTTPException(status_code=400, detail=f"音频不能超过 {limit_mb} MB")
 
     ext = AUDIO_EXT_BY_MIME[mime]
-    abs_dir = safe_media_path(projects_dir(), project_id, subdir)
-    abs_dir.mkdir(parents=True, exist_ok=True)
     # 用户原始文件名一律丢弃：只保留服务端生成的唯一名称与白名单后缀。
-    rel_path = Path("projects") / project_id / subdir / f"{uuid.uuid4().hex[:12]}{ext}"
-    target = safe_media_path(data_dir(), str(rel_path))
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_bytes(data)
+    rel_path, _ = _store_upload(project_id, subdir, data, ext)
 
     asset = Asset(
         project_id=project_id,
@@ -289,7 +306,7 @@ def list_audio_assets(db: Session, project_id: str) -> list[dict]:
     """项目内可用作 BGM 的音频素材（新上传的在前）。
 
     排除 ``shot_voice``：分镜配音是逐台词的短音频，混进 BGM 下拉框只会
-    让人误把台词当背景音乐。这是**过滤**而不是隐藏错误：配音在配音面板里
+    让人误把台词当背景音乐。这是**过滤**而不是隐藏错误：配音在面板里
     仍然可见。
     """
     rows = (
@@ -376,10 +393,12 @@ def delete_asset(db: Session, asset_id: str) -> dict:
         {"reference_asset_id": None}
     )
     path = resolve_asset_file(a, require_exists=False)
+    storage = media_storage()
     db.delete(a)
     db.commit()
-    if path is not None and path.is_file():
-        path.unlink()
+    # 库记录先删、文件后删：即使文件删除失败，也不会留下指向不存在记录的资产。
+    if path is not None and storage.exists(path):
+        storage.delete(path)
     return {"deleted": asset_id}
 
 
@@ -411,6 +430,9 @@ __all__ = [
     "link_reference",
     "list_assets",
     "list_audio_assets",
+    "media_path",
+    "media_relative",
+    "media_storage",
     "resolve_asset_file",
     "safe_media_path",
     "save_audio_upload",

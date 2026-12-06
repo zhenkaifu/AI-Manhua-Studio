@@ -27,7 +27,6 @@
 from __future__ import annotations
 
 import json
-import shutil
 import time
 import uuid
 from datetime import datetime, timezone
@@ -39,7 +38,14 @@ from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
-from app.core.paths import data_dir, deliverables_dir, temp_dir
+from app.core.paths import (
+    SCOPE_DELIVERABLES,
+    SCOPE_MEDIA,
+    SCOPE_TEMP,
+    TraversalPathError,
+    get_storage,
+    temp_dir,
+)
 from app.database.models import (
     Asset,
     Episode,
@@ -77,6 +83,26 @@ VERSION_RETRY = 5
 
 
 # ------------------------------------------------------------------ 素材解析
+
+
+def _media_storage():
+    """当前生效的媒体存储后端（``data/`` 作用域）。"""
+    return get_storage(SCOPE_MEDIA)
+
+
+def _deliverables_storage():
+    """当前生效的成片交付存储后端（``deliverables/`` 作用域）。"""
+    return get_storage(SCOPE_DELIVERABLES)
+
+
+def _temp_storage():
+    """当前生效的临时暂存存储后端（``temp/`` 作用域）。
+
+    合成片段、concat 清单、导出中间文件都落在这里。单独一个作用域是因为
+    「临时暂存」与「媒体资产」生命周期完全不同：即使媒体层换成对象存储，
+    ffmpeg 仍然需要真实本地文件，由该作用域的后端自行决定落盘位置。
+    """
+    return get_storage(SCOPE_TEMP)
 
 
 def _asset_path(asset: Asset | None) -> Path | None:
@@ -338,7 +364,7 @@ def build_manifest(db: Session, episode: Episode, *, prefer_video: bool = True) 
                 "subtitle": _speaker_line(shot.dialogue),
                 "source_kind": source_kind,
                 "asset_id": asset_id,
-                "rel_path": str(rel_path.relative_to(data_dir())),
+                "rel_path": asset_service.media_relative(rel_path),
                 "shot_video_id": video_id,
                 "planned_duration": round(planned, 3),
                 "segment_duration": round(max(MIN_SEGMENT_SECONDS, segment), 3),
@@ -346,7 +372,7 @@ def build_manifest(db: Session, episode: Episode, *, prefer_video: bool = True) 
                 "voice_version": voice.version if voice else None,
                 "voice_duration": voice_duration,
                 "voice_rel_path": (
-                    str(voice_path.relative_to(data_dir())) if voice_path else None
+                    asset_service.media_relative(voice_path) if voice_path else None
                 ),
             }
         )
@@ -403,7 +429,7 @@ def _bgm_preflight(db: Session, episode: Episode, bgm_asset_id: str | None) -> d
         "ok": True,
         "detail": None,
         "mime_type": asset.mime_type,
-        "file_size": path.stat().st_size if path.is_file() else None,
+        "file_size": _media_storage().size(path),
     }
 
 
@@ -853,10 +879,12 @@ def create_job(
         "audio_bitrate": settings.ffmpeg_audio_bitrate,
         "subtitle_mode": mode,
         "bgm_asset_id": bgm_asset.id if bgm_asset else None,
-        "bgm_rel_path": str(bgm_path.relative_to(data_dir())) if bgm_path else None,
+        "bgm_rel_path": asset_service.media_relative(bgm_path) if bgm_path else None,
         # 冻结 MIME / 原始文件信息：任务事后可解释「这条 BGM 当时用的是什么」。
         "bgm_mime_type": (bgm_asset.mime_type if bgm_asset else None),
-        "bgm_file_size": (bgm_path.stat().st_size if bgm_path else None),
+        "bgm_file_size": (
+            _media_storage().size(bgm_path) if bgm_path else None
+        ),
         "bgm_volume": float(
             settings.ffmpeg_bgm_volume if bgm_volume is None else bgm_volume
         ),
@@ -1099,11 +1127,12 @@ def _deliverable_file(relative: str | None) -> Path:
     """把库里的相对路径还原成 ``deliverables/`` 下的真实文件（防目录穿越）。"""
     if not relative:
         raise HTTPException(status_code=404, detail="该导出记录没有对应的文件")
-    root = deliverables_dir().resolve()
-    path = (root / relative).resolve()
-    if root != path and root not in path.parents:
-        raise HTTPException(status_code=400, detail="导出文件路径无效")
-    if not path.is_file():
+    storage = _deliverables_storage()
+    try:
+        path = storage.path(str(relative))
+    except TraversalPathError:
+        raise HTTPException(status_code=400, detail="导出文件路径无效") from None
+    if not storage.exists(path):
         raise HTTPException(
             status_code=404,
             detail="成片文件已不存在（可能被手动移动或删除），请重新导出",
@@ -1157,7 +1186,7 @@ def _silent_specs(specs: list[dict]) -> list[dict]:
         if not (spec.get("dialogue") or "").strip():
             continue
         relative = spec.get("voice_rel_path")
-        if relative and (data_dir() / str(relative)).is_file():
+        if relative and _media_storage().exists(str(relative)):
             continue
         silent.append({"shot_id": spec.get("shot_id"),
                        "shot_index": spec.get("shot_index")})
@@ -1180,8 +1209,8 @@ def _segment_args(
     fade_in = fade if index == 0 else 0.0
     fade_out = fade if last else 0.0
 
-    source = (data_dir() / spec["rel_path"]).resolve()
-    if not source.is_file():
+    source = _media_storage().resolve(spec["rel_path"])
+    if not _media_storage().exists(source):
         raise RuntimeError(
             f"镜头 {spec['shot_index']} 的素材文件已丢失（{spec['rel_path']}），请重新导出"
         )
@@ -1212,8 +1241,8 @@ def _segment_args(
 
     voice_index = None
     if spec.get("voice_rel_path"):
-        voice_path = (data_dir() / spec["voice_rel_path"]).resolve()
-        if voice_path.is_file():
+        voice_path = _media_storage().resolve(spec["voice_rel_path"])
+        if _media_storage().exists(voice_path):
             args += ["-i", str(voice_path)]
             voice_index = inputs
             inputs += 1
@@ -1223,14 +1252,12 @@ def _segment_args(
         # 走到这里 BGM 已由 verify_frozen_bgm 校验过；若仍读不到，说明渲染期间
         # 被并发删除，此时必须抛错而不是静默跳过（否则成片会莫名没有音乐）。
         try:
-            bgm_path = asset_service.safe_media_path(
-                data_dir().resolve(), str(config["bgm_rel_path"])
-            )
-        except HTTPException as exc:
+            bgm_path = _media_storage().path(str(config["bgm_rel_path"]))
+        except TraversalPathError as exc:
             raise RuntimeError(
-                f"背景音乐路径无效：{exc.detail}，请重新选择 BGM 后导出"
+                f"背景音乐路径无效：{exc}，请重新选择 BGM 后导出"
             ) from None
-        if not bgm_path.is_file():
+        if not _media_storage().exists(bgm_path):
             raise RuntimeError(
                 "背景音乐文件在合成过程中丢失，请重新上传音频素材后重新导出"
             )
@@ -1337,7 +1364,8 @@ def _render_segment(
         is_cancelled=lambda: _is_cancelled(db, job.id),
         cwd=workdir,
     )
-    if not output.is_file():
+    # 片段是 ffmpeg 刚写出的本地暂存物，存在性经 temp 作用域校验。
+    if not _temp_storage().exists(output):
         raise RuntimeError(f"镜头 {spec['shot_index']} 合成后未生成片段文件")
     return output
 
@@ -1367,7 +1395,10 @@ def _concat_segments(
 ) -> Path:
     """把统一编码参数的片段 ``-c copy`` 拼成整集（不二次编码，速度快且无代际损失）。"""
     list_file = workdir / "concat.txt"
-    list_file.write_text(ff.concat_list_content(segments), encoding="utf-8")
+    # concat 清单是临时暂存物，走 temp 作用域（不是媒体资产）。
+    list_file = _temp_storage().write_text(
+        list_file, ff.concat_list_content(segments)
+    )
     output = workdir / "episode.mp4"
     ff.run(
         ["-f", "concat", "-safe", "0", "-i", str(list_file),
@@ -1381,7 +1412,7 @@ def _concat_segments(
         is_cancelled=lambda: _is_cancelled(db, job.id),
         cwd=workdir,
     )
-    if not output.is_file():
+    if not _temp_storage().exists(output):
         raise RuntimeError("拼接后未生成整集成片文件")
     return output
 
@@ -1407,7 +1438,7 @@ def _mux_soft_subtitles(
         is_cancelled=lambda: _is_cancelled(db, job.id),
         cwd=workdir,
     )
-    if not output.is_file():
+    if not _temp_storage().exists(output):
         raise RuntimeError("软字幕封装未生成成片文件")
     return output
 
@@ -1421,7 +1452,8 @@ def _next_version(db: Session, episode_id: str, target_dir: Path) -> int:
         or 0
     )
     candidate = int(current) + 1
-    while (target_dir.parent / f"v{candidate}").exists():
+    # 目录存在性同样经存储抽象（对象存储后端可换成「前缀下是否还有对象」）。
+    while _deliverables_storage().is_dir(target_dir.parent / f"v{candidate}"):
         candidate += 1
     return candidate
 
@@ -1436,30 +1468,31 @@ def _save_export(
     版本号由唯一索引兜底：并发导出发生冲突时回滚、换下一个版本号重试，
     绝不覆盖已有成片目录。
     """
-    root = deliverables_dir()
-    episode_dir = root / job.episode_id
+    storage = _deliverables_storage()
+    episode_key = str(job.episode_id)
+    episode_dir = storage.path(episode_key)
     for attempt in range(VERSION_RETRY):
         version = _next_version(db, job.episode_id, episode_dir)
-        target_dir = episode_dir / f"v{version}"
-        target_dir.mkdir(parents=True, exist_ok=True)
+        target_dir = storage.path(episode_key, f"v{version}")
+        storage.ensure_dir(target_dir)
         target_video = target_dir / "episode.mp4"
         target_srt = target_dir / "episode.srt" if srt is not None else None
         try:
-            shutil.move(str(video), str(target_video))
+            storage.move(video, target_video)
             if srt is not None and target_srt is not None:
-                shutil.move(str(srt), str(target_srt))
+                storage.move(srt, target_srt)
             with db.begin_nested():
                 export = EpisodeExport(
                     project_id=job.project_id,
                     episode_id=job.episode_id,
                     generation_job_id=job.id,
                     version=version,
-                    file_path=str(target_video.relative_to(root)),
+                    file_path=storage.relative(target_video),
                     subtitle_path=(
-                        str(target_srt.relative_to(root)) if target_srt else None
+                        storage.relative(target_srt) if target_srt else None
                     ),
                     mime_type="video/mp4",
-                    file_size=target_video.stat().st_size if target_video.is_file() else None,
+                    file_size=storage.size(target_video),
                     duration=info.duration,
                     width=info.width,
                     height=info.height,
@@ -1483,8 +1516,11 @@ def _save_export(
                     f"导出版本号分配重试 {VERSION_RETRY} 次仍冲突，"
                     f"成片已保存在 {target_dir}，请稍后重新导出"
                 ) from None
-            parked = episode_dir / f"v{_next_version(db, job.episode_id, episode_dir)}"
-            shutil.move(str(target_dir), str(parked))
+            parked = storage.path(
+                episode_key,
+                f"v{_next_version(db, job.episode_id, episode_dir)}",
+            )
+            storage.move(target_dir, parked)
             time.sleep(0.1 * (attempt + 1))
     raise RuntimeError("unreachable")
 
@@ -1493,18 +1529,17 @@ def verify_frozen_bgm(config: dict) -> None:
     """校验任务快照里冻结的 BGM 文件仍然存在；缺失时抛可操作的中文错误。
 
     只在「快照确实带了 BGM」时生效：``bgm_rel_path`` 为空表示本集本来就不要
-    背景音乐，属于用户选择，不是异常。路径同样经 ``data_dir()`` 归一化并
-    强制限制在 ``data/`` 内（防止快照被篡改成项目外路径）。
+    背景音乐，属于用户选择，不是异常。路径同样经存储抽象归一化并强制限制
+    在 ``data/`` 作用域内（防止快照被篡改成项目外路径）。
     """
     relative = config.get("bgm_rel_path")
     if not relative:
         return
-    root = data_dir().resolve()
     try:
-        path = asset_service.safe_media_path(root, str(relative))
-    except HTTPException as exc:
-        raise RuntimeError(f"背景音乐路径无效：{exc.detail}，请重新选择 BGM 后导出") from None
-    if not path.is_file():
+        path = _media_storage().path(str(relative))
+    except TraversalPathError as exc:
+        raise RuntimeError(f"背景音乐路径无效：{exc}，请重新选择 BGM 后导出") from None
+    if not _media_storage().exists(path):
         raise RuntimeError(
             "背景音乐文件已丢失（可能被手动移动或删除），"
             "请重新上传音频素材并在交付面板重新选择 BGM 后再导出"
@@ -1606,8 +1641,10 @@ def run_job(job_id: str) -> None:
         srt_path: Path | None = None
         cues = _subtitles(specs)
         if cues and subtitle_mode != "off":
-            srt_path = workdir / "episode.srt"
-            srt_path.write_text(ff.build_srt(cues), encoding="utf-8")
+            # 字幕中间产物同样落 temp 作用域；导出成功后由 storage.move 搬进成片目录。
+            srt_path = _temp_storage().write_text(
+                workdir / "episode.srt", ff.build_srt(cues)
+            )
 
         if subtitle_mode == "soft" and srt_path is not None:
             try:

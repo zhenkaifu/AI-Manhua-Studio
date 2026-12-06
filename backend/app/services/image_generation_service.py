@@ -9,7 +9,6 @@ from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
-from app.core.paths import data_dir
 from app.database.models import (
     Asset,
     Character,
@@ -21,7 +20,7 @@ from app.database.models import (
     Shot,
     ShotImage,
 )
-from app.services import entity_linker, prompt_builder
+from app.services import asset_service, entity_linker, prompt_builder
 from app.services.episode_service import get_shot
 
 DEFAULT_WIDTH = 512
@@ -586,7 +585,7 @@ def regenerate_shot(
             asset = db.get(Asset, aid)
             if not asset:
                 raise HTTPException(status_code=400, detail=f"参考素材不存在: {aid}")
-            if not (data_dir() / asset.file_path).exists():
+            if asset_service.resolve_asset_file(asset) is None:
                 raise HTTPException(status_code=400, detail=f"参考素材文件已丢失: {aid}")
         ref_override = json.dumps(
             {
@@ -642,7 +641,7 @@ def _save_candidate(
     唯一索引 (shot_id, version) 兜底并发；即使重试失败也先把 PNG 写入磁盘，
     绝不丢失已成功生成的图片。
     """
-    (out_dir / filename).write_bytes(data)  # 先落盘，图片永远不丢
+    asset_service.media_storage().write_bytes(out_dir / filename, data)  # 先落盘，图片永远不丢
 
     for attempt in range(max_retries):
         try:
@@ -699,9 +698,8 @@ def _save_entity_reference(
     """保存档案生成图并设为当前参考图，旧资产仍保留在资产库。"""
     folder = {"character": "characters", "scene": "scenes", "prop": "props"}[job.target_type]
     rel_dir = Path("projects") / job.project_id / folder / job.target_id / "generated"
-    out_dir = data_dir() / rel_dir
-    out_dir.mkdir(parents=True, exist_ok=True)
-    (out_dir / filename).write_bytes(data)
+    out_dir = asset_service.media_storage().path(str(rel_dir))
+    asset_service.media_storage().write_bytes(out_dir / filename, data)
     asset = Asset(
         project_id=job.project_id,
         asset_type=f"{job.target_type}_reference",
@@ -742,11 +740,11 @@ async def run_job(job_id: str, provider) -> None:
         db.commit()
 
         if job.target_type == "shot":
-            out_dir = (
-                data_dir() / "projects" / job.project_id / "generated"
-                / job.episode_id / job.shot_id
+            # 候选图目录同样经存储抽象解析（写盘时自动建父目录）
+            out_dir = asset_service.media_storage().path(
+                "projects", job.project_id, "generated",
+                job.episode_id, job.shot_id,
             )
-            out_dir.mkdir(parents=True, exist_ok=True)
             ref_paths, char_ref_ids, scene_ref_ids = [], [], []
             # 新任务在创建时已经冻结；历史任务首次执行时补冻结，重试也不再漂移。
             if job.reference_override is None:
@@ -769,8 +767,8 @@ async def run_job(job_id: str, provider) -> None:
                     asset = db.get(Asset, aid)
                     if not asset:
                         raise RuntimeError(f"任务冻结的参考素材不存在: {aid}")
-                    path = data_dir() / asset.file_path
-                    if not path.is_file():
+                    path = asset_service.resolve_asset_file(asset)
+                    if path is None:
                         raise RuntimeError(f"任务冻结的参考素材文件已丢失: {aid}")
                     ref_paths.append(path)
                     id_list.append(aid)
