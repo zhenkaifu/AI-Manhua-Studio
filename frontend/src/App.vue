@@ -8,16 +8,16 @@ import AssetLibraryView from './views/AssetLibraryView.vue';
 import SettingsView from './views/SettingsView.vue';
 import { parseHash, pushRoute, subscribeRoute } from './router';
 
-const view = ref('dashboard'); const projects = ref([]); const currentProjectId = ref(''); const initialStage = ref(1); const dashboardKey = ref(0); const error = ref('');
+const view = ref('dashboard'); const projects = ref([]); const currentProjectId = ref(''); const initialStage = ref(1); const dashboardKey = ref(0); const error = ref(''); const errorIsNetwork = ref(false);
 const NAV = [{ key: 'dashboard', label: '仪表盘', icon: 'grid' }, { key: 'projects', label: '项目', icon: 'folder' }, { key: 'assets', label: '资产库', icon: 'library' }, { key: 'settings', label: '设置', icon: 'settings' }];
 let unsubscribe = null;
-async function loadProjects() { try { projects.value = await api.listProjects(); error.value = ''; } catch (e) { error.value = e.message; } }
+async function loadProjects() { try { projects.value = await api.listProjects(); error.value = ''; errorIsNetwork.value = false; } catch (e) { error.value = e.message; errorIsNetwork.value = !!e?.isNetworkError; } }
 function openWorkspace(id, stage = 1) {
   currentProjectId.value = id; initialStage.value = Number(stage) || 1; view.value = 'workspace';
   pushRoute(id, initialStage.value);
 }
 function navigate(key) {
-  error.value = '';
+  error.value = ''; errorIsNetwork.value = false;
   if (key === 'projects') {
     let recent = null;
     try { recent = JSON.parse(localStorage.getItem('manhua:last-project') || 'null'); } catch {}
@@ -66,7 +66,7 @@ onBeforeUnmount(() => { if (unsubscribe) { unsubscribe(); unsubscribe = null; } 
       <nav class="main-nav" aria-label="主导航"><button v-for="item in NAV" :key="item.key" :class="{ active: view === item.key }" @click="navigate(item.key)"><SvgIcon :name="item.icon" :size="17" /><span>{{ item.label }}</span></button></nav>
       <div class="local-badge"><i></i>本地工作区</div>
     </header>
-    <main class="app-content"><p v-if="error" class="app-error">{{ error }}。请确认后端服务已启动。</p><DashboardView v-if="view === 'dashboard'" :key="dashboardKey" @open="openWorkspace" /><AssetLibraryView v-else-if="view === 'assets'" :projects="projects" :initial-project-id="currentProjectId" /><SettingsView v-else-if="view === 'settings'" /></main>
+    <main class="app-content"><p v-if="error" class="app-error">{{ error }}{{ errorIsNetwork ? '' : '。请确认后端服务已启动。' }}</p><DashboardView v-if="view === 'dashboard'" :key="dashboardKey" @open="openWorkspace" /><AssetLibraryView v-else-if="view === 'assets'" :projects="projects" :initial-project-id="currentProjectId" /><SettingsView v-else-if="view === 'settings'" /></main>
     <footer class="app-footer"><span>从小说到分镜制作包</span><span>本地创作 · 人工把关</span></footer>
   </div>
 </template>

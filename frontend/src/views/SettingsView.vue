@@ -91,9 +91,15 @@ async function checkAll() {
     if (loaded) {
       await runPreflight(selectedProfileId.value);
     }
-  } catch {
-    backend.value = 'offline';
+  } catch (e) {
+    // 只有「网络层失败」才代表后端连不上。后端活着但返回 4xx/5xx
+    // （例如迁移未跑完、某个诊断接口报错）时，若也标成「未连接」，
+    // 用户会被引去「启动后端」，排查方向与真实原因完全相反。
+    backend.value = e?.isNetworkError ? 'offline' : 'online';
     preflightRaw.value = null;
+    if (!e?.isNetworkError) {
+      profilesError.value = e?.message || '后端已连接，但该接口返回错误';
+    }
   } finally {
     checkingAll.value = false;
   }
@@ -171,7 +177,8 @@ onMounted(checkAll);
       </div>
 
       <p v-if="backend === 'offline'" class="inline-alert error">
-        无法连接到后端服务，请先启动 FastAPI 后端后再重新检测。
+        无法连接到后端服务。请确认 FastAPI 后端已启动（默认
+        <code>{{ 'http://127.0.0.1:8000' }}</code>），并确认后端 CORS 已放行当前前端地址；然后重新检测。
       </p>
       <p v-else-if="!profilesLoading && !profilesState.configurationValid && profilesState.configuredProfile" class="inline-alert warn">
         后端环境变量 PROFILE_NAME 当前值「{{ profilesState.configuredProfile }}」不在已登记档位目录中，请在下方选择有效档位并检查配置。

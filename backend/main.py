@@ -84,14 +84,16 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+# CORS 白名单统一由 ``settings`` 提供，不再在此硬编码端口：
+#   * 前端 Vite 在 5173 被占用时会自动顺延到 5174/5175…，硬编码 5173 会让
+#     浏览器因缺少 ``Access-Control-Allow-Origin`` 直接拦下响应，前端只能
+#     看到 ``TypeError: Failed to fetch`` 与「无法连接到后端服务」这句误报。
+#   * 默认 ``cors_allow_origin_regex`` 放行本机回环地址上的任意端口，
+#     云端部署可用 ``CORS_ALLOW_ORIGINS`` / ``CORS_ALLOW_ORIGIN_REGEX`` 覆盖。
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost:5173",
-        "http://127.0.0.1:5173",
-        "http://localhost:7100",
-        "http://127.0.0.1:7100",
-    ],
+    allow_origins=list(settings.cors_allow_origins),
+    allow_origin_regex=settings.cors_allow_origin_regex or None,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],

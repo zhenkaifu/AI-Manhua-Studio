@@ -223,6 +223,33 @@ class Settings(BaseSettings):
     #: 片头/片尾黑场淡入淡出时长（秒），0 表示不加。
     ffmpeg_fade_seconds: float = Field(default=0.4, ge=0.0, le=3.0, validation_alias=_ffmpeg_alias("FFMPEG_FADE_SECONDS"))
 
+    # ------------------------------------------------------------- 前端联调 / CORS
+    # 前端 Vite 开发服务器默认 5173，但 5173 被占用时 Vite 会自动顺延到
+    # 5174/5175…。此时后端若仍只白名单 5173，浏览器会因响应缺少
+    # ``Access-Control-Allow-Origin`` 整个拦下，fetch 只抛
+    # ``TypeError: Failed to fetch``，前端只能显示「无法连接到后端服务」。
+    # 因此默认值在保留原有显式 origin 的同时，额外放行「本机回环地址上的任意
+    # 端口」，覆盖 Vite 端口顺延与 ``vite preview``；云端部署可用环境变量覆盖。
+    cors_allow_origins: tuple = Field(
+        default=(
+            "http://localhost:5173",
+            "http://127.0.0.1:5173",
+            "http://localhost:7100",
+            "http://127.0.0.1:7100",
+        ),
+        validation_alias=AliasChoices(
+            "CORS_ALLOW_ORIGINS", "MANHUA_CORS_ALLOW_ORIGINS"
+        ),
+    )
+    #: 额外放行的 origin 正则。默认只命中本机回环地址，公网域名不会被这条
+    #: 正则命中，必须显式写进 ``cors_allow_origins`` 才放行。
+    cors_allow_origin_regex: str = Field(
+        default=r"^https?://(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$",
+        validation_alias=AliasChoices(
+            "CORS_ALLOW_ORIGIN_REGEX", "MANHUA_CORS_ALLOW_ORIGIN_REGEX"
+        ),
+    )
+
     model_config = SettingsConfigDict(
         # 前缀之外的 ``COMFYUI_*`` / ``VIDEO_MODEL_*`` 等裸名变量同样被接受。
         env_prefix="MANHUA_",

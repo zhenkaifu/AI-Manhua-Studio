@@ -1,5 +1,41 @@
-const BASE = "http://127.0.0.1:8000";
+// 后端根地址。默认本机 FastAPI（main.py 监听 127.0.0.1:8000）。
+// 允许用构建期环境变量覆盖，避免云端部署 / 换端口时只能改源码：
+//   VITE_API_BASE_URL=https://api.example.com npm run build
+// 注意：改这里只改「请求地址」，后端 CORS 白名单仍需放行前端 origin，
+// 否则浏览器依旧只会抛 TypeError: Failed to fetch（见 main.py 的 CORS 注释）。
+const BASE = (
+  import.meta.env?.VITE_API_BASE_URL || "http://127.0.0.1:8000"
+).replace(/\/+$/, "");
 const API = BASE + "/api/v1";
+
+// fetch 在网络层失败（后端未启动、端口不对、被 CORS 拦下）时只会抛
+// ``TypeError: Failed to fetch``，浏览器为安全起见不给出真实原因。
+// 原样透出会让用户只看到这句英文、误以为「后端没启动」——而实际常见原因
+// 是前端跑在 5174 等非白名单端口上被 CORS 拦掉。这里统一换成可操作的中文
+// 提示，并把真正请求的地址带出来，便于自查端口 / CORS 配置。
+const NETWORK_ERROR_HINT = `无法连接到后端 ${BASE}。请确认后端服务已启动，且该地址的 CORS 已放行当前前端地址。`;
+
+function toNetworkError(err) {
+  // 只改写网络层失败；HTTP 4xx/5xx 已由 req() 转成带 detail 的业务错误。
+  if (err instanceof TypeError) {
+    const wrapped = new Error(NETWORK_ERROR_HINT);
+    // 打标记供 UI 区分「连不上后端」与「后端返回的业务错误」：
+    // 前者文案已自带完整指引，界面不要再追加「请确认后端服务已启动」造成重复
+    // 或把业务错误误标成连不上。
+    wrapped.isNetworkError = true;
+    return wrapped;
+  }
+  return err;
+}
+
+/** 统一包装 fetch：网络层异常转中文可操作提示，不吞掉原始错误类型。 */
+async function safeFetch(url, options) {
+  try {
+    return await fetch(url, options);
+  } catch (err) {
+    throw toNetworkError(err);
+  }
+}
 
 // 后端把声音名以 UTF-8 hex 放进响应头（HTTP 头不支持裸非 ASCII）
 function decodeVoiceHeader(value) {
@@ -13,7 +49,7 @@ function decodeVoiceHeader(value) {
 }
 
 async function req(path, options = {}) {
-  const r = await fetch(API + path, options);
+  const r = await safeFetch(API + path, options);
   if (!r.ok) {
     let msg = r.statusText;
     try {
@@ -35,7 +71,7 @@ const json = (method, path, body) =>
 export const api = {
   // Phase 1：小说生成剧本（不在 /api/v1 下）
   async generate(novel) {
-    const r = await fetch(BASE + "/generate", {
+    const r = await safeFetch(BASE + "/generate", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ novel }),
@@ -205,7 +241,7 @@ export const api = {
 
   // 试听：返回 Blob URL（短音频、不落库）。失败时抛出后端的中文 detail。
   async previewVoice(sid, data = {}) {
-    const r = await fetch(`${API}/shots/${sid}/voice-preview`, {
+    const r = await safeFetch(`${API}/shots/${sid}/voice-preview`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(data),
