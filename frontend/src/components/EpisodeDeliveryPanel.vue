@@ -22,6 +22,7 @@
  */
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { api } from '../services/api';
+import { missingCounts, missingStatus, missingSummary } from './stages/voiceMix';
 
 const props = defineProps({
   projectId: { type: String, required: true },
@@ -39,6 +40,15 @@ const busyId = ref('');
 const error = ref('');
 const notice = ref('');
 const expandedPreflight = ref(false);
+/**
+ * 导出前缺配音清单（T6）：与导出前体检并排展示。
+ * 导出允许继续（这是显式降级），但作者必须在按下导出前看到「哪些镜头会没声音」。
+ */
+const missing = ref(null);
+const missingBusy = ref(false);
+const fillBusy = ref(false);
+const fillResult = ref(null);
+let missingTimer = null;
 // BGM 音频素材：列表由后端返回（asset_type=bgm，自动排除逐句配音）
 const audioAssets = ref([]);
 const audioLoading = ref(false);
@@ -82,6 +92,39 @@ const effectiveBgmVolume = computed(() =>
 );
 /** 最近一次成功完成的成片：用来在任务结束后给作者一个明确的完成回执。 */
 const latestExport = computed(() => exports.value[0] || null);
+
+/**
+ * 完成回执里的显式降级说明（T6）。
+ *
+ * 后端把成片真相分成两处：``config``（冻结参数，如 bgm_asset_id）与
+ * ``notes``（逐条降级说明，如「该镜头用定稿图定格」）。前端只做转达，
+ * 绝不改写、也不隐藏——作者必须知道这一版成片到底掺了什么降级。
+ */
+const latestDegradations = computed(() => {
+  const item = latestExport.value;
+  if (!item) return [];
+  const out = [];
+  const config = item.config || {};
+  const manifest = Array.isArray(item.shot_manifest) ? item.shot_manifest : [];
+  // 真实字段是 ``source_kind``（'video' | 'image'），取自 build_manifest 的快照。
+  // 写错成 ``seg.source`` 不会报错，只会让这条降级提示永远不出现（死 UI）。
+  const frozen = manifest.filter((seg) => seg && seg.source_kind === 'image').length;
+  const videos = manifest.filter((seg) => seg && seg.source_kind === 'video').length;
+  if (frozen) {
+    out.push(
+      `${frozen} 个镜头没有动态视频，改用定稿图定格${videos ? `（其余 ${videos} 镜为视频）` : ''}`
+    );
+  }
+  if (item.subtitle_mode === 'off') {
+    out.push('本版未处理字幕，成片没有对白字幕');
+  } else if (item.subtitle_mode === 'soft') {
+    out.push('字幕以软字幕封装，播放器关闭字幕轨时看不到对白');
+  }
+  if (!config.bgm_asset_id) {
+    out.push('本版未混入背景音乐');
+  }
+  return out;
+});
 /**
  * 「最近一次合成已完成」的回执。
  *
@@ -185,8 +228,190 @@ async function load(silent = false) {
 }
 
 async function refreshAll() {
-  await Promise.all([loadCapability(), loadAudioAssets(), loadPreflight(), load()]);
+  // 缺配音清单必须一起刷新：切集后若不同步，缺音卡会停上一集的结论（或被判成「空」）
+  await Promise.all([
+    loadCapability(),
+    loadAudioAssets(),
+    loadPreflight(),
+    load(),
+    loadMissingVoices(true),
+  ]);
 }
+
+/** 缺配音清单：只读接口；失败必须明说「没查到」，不能假装配音完整。 */
+async function loadMissingVoices(silent = false) {
+  if (!props.episodeId) {
+    missing.value = null;
+    return;
+  }
+  if (!silent) missingBusy.value = true;
+  try {
+    missing.value = await api.missingVoices(props.episodeId);
+    if (!silent) error.value = '';
+  } catch (e) {
+    missing.value = null;
+    if (!silent) error.value = `缺配音清单读取失败：${e.message}`;
+  } finally {
+    missingBusy.value = false;
+  }
+}
+
+const missingView = computed(() => missingSummary(missing.value));
+
+/**
+ * 兜底来源：导出前体检（``export/preflight``）本身就带 ``missing_voice`` /
+ * ``voice_notice`` / ``missing_voice_fill``（T5 契约）。
+ * 当独立的 ``/voices/missing`` 请求失败时，用它渲染已有结论——
+ * 宁可展示「体检结论」，也绝不因为一次请求失败就冒出一句「配音完整」。
+ */
+const missingFallback = computed(() => {
+  if (missing.value !== null) return null;
+  // 计数口径统一走 missingCounts()：体检接口的键名是 missing_voice_count /
+  // missing_voice_unmeasured_count，与独立清单接口完全不同，手写键名极易拼错。
+  const { count, unmeasured } = missingCounts(preflight.value);
+  const list = preflight.value?.missing_voice || [];
+  if (!count && !unmeasured) return null;
+  return {
+    count,
+    unmeasured,
+    notice: preflight.value?.voice_notice || '',
+    shots: list.map((item) => ({
+      ...item,
+      statusLabel: missingStatus(item?.status).label,
+      tone: missingStatus(item?.status).tone,
+      actionLabel: missingStatus(item?.status).action,
+    })),
+  };
+});
+
+/**
+ * 按钮计数与禁用判断的唯一口径（T6）：
+ * 独立清单接口失败时 ``missing.value`` 是 ``null``，此时体检兜底里其实已经有
+ * 「缺了哪几镜」的结论。若仍用 ``missing.value`` 判断，就会出现
+ * 「明明显示缺 2 镜，一键补配按钮却灰着」的死按钮——用这个合并口径修掉。
+ */
+const effectiveMissing = computed(() => (missing.value !== null ? missing.value : missingFallback.value));
+
+/** 按钮上显示的缺音镜头数：与禁用判断同源，绝不出现「按钮写着 0 镜却在告警」。 */
+const effectiveMissingCount = computed(() => {
+  const source = effectiveMissing.value;
+  return source ? Number(source.count ?? 0) : 0;
+});
+
+/**
+ * 缺口是否需要在界面上高亮：缺人声或读不出时长都算。
+ * 必须基于合并口径，否则「独立清单接口失败 + 体检已发现缺音」时卡片毫无警示色，
+ * 作者会误以为一切正常。
+ */
+const needsVoiceAttention = computed(() => {
+  const { count, unmeasured } = missingCounts(effectiveMissing.value);
+  return count > 0 || unmeasured > 0;
+});
+
+/**
+ * 是否仍有配音任务在进行：只看清单里**实时**的 ``active_job``。
+ *
+ * 这是「缺音清单还会自己变」的唯一可靠信号——后端每次都用
+ * ``_active_job(db, shot.id)`` 现查数据库，任务结束后自然变回 ``null``，
+ * 轮询因此会自我收敛、到点自动安静下来。
+ *
+ * 反面教材（别再加回来）：拿补配接口返回的 ``filled[].job_id`` 当轮询条件。
+ * 那是**历史回执**——任务几秒前就跑完了，``fillResult`` 里仍留着 job_id，
+ * 于是定时器在整个页面生命周期里每 5 秒空转发一次请求，还让作者以为
+ * 系统仍在处理。读不出时长的 ``unmeasured`` 同理，是不会自愈的终态。
+ */
+const hasPendingVoiceJob = computed(() => {
+  const source = effectiveMissing.value;
+  const shots = Array.isArray(source?.shots) ? source.shots : [];
+  return shots.some((item) => item && item.active_job);
+});
+
+const fillDisabledReason = computed(() => {
+  if (fillBusy.value) return '正在补配，请等待本次结果返回';
+  if (!effectiveMissing.value) {
+    return '请先重新检查，确认哪些镜头缺配音';
+  }
+  // 注意：这里必须读 effectiveMissing，不能读 missingView——
+  // 只有体检兜底时 missingView 是空的，会把「确实缺 2 镜」判成「没有缺音」而误禁用按钮。
+  if (effectiveMissingCount.value === 0) {
+    // 读不到「读不出时长」时不能说「本集没有会缺人声的镜头」——那是假宣告。
+    return missingCounts(effectiveMissing.value).unmeasured > 0
+      ? '这些镜头只是读不出时长，补配不会重复生成，请人工核对或重新生成'
+      : '本集没有会缺人声的镜头';
+  }
+  if (effectiveMissing.value?.fill_available === false) {
+    return '后端标记当前不可补配，请查看逐镜原因';
+  }
+  return '';
+});
+
+/** 一键补配：绝不静默继续导出，结果逐镜回显（成功/跳过/失败）。 */
+async function fillMissingVoices() {
+  if (!props.episodeId || fillDisabledReason.value) return;
+  fillBusy.value = true;
+  error.value = '';
+  notice.value = '';
+  fillResult.value = null;
+  try {
+    fillResult.value = await api.fillMissingVoices(props.episodeId);
+    notice.value = fillResult.value.notice || '补配请求已提交。';
+    // 补配改变了配音可用性，导出前体检结论已过期，必须一起刷新
+    await Promise.all([loadMissingVoices(true), loadPreflight()]);
+    emit('refresh');
+  } catch (e) {
+    error.value = `一键补配未成功：${e.message}`;
+    await loadMissingVoices(true);
+  } finally {
+    fillBusy.value = false;
+  }
+}
+
+/**
+ * 逐镜补配（T6）：清单每一行都能立刻动手，而不是只显示「下一步：生成配音」。
+ * 与「一键补配」同一套后端语义：``select`` 只定稿、``generate`` 才新建任务、
+ * ``review`` 不重复生成（如实告知需人工核对）。
+ */
+async function fillOne(item) {
+  if (!item || !props.episodeId || busyId.value) return;
+  if (item.action === 'review') {
+    notice.value = `镜头 ${item.shot_index} 已有定稿配音，只是读不出时长：补配不会重复生成，请人工核对或重新生成。`;
+    return;
+  }
+  const guard = `fill:${item.shot_id}`;
+  busyId.value = guard;
+  error.value = '';
+  notice.value = '';
+  try {
+    if (item.action === 'select') {
+      if (!item.candidate_voice_id) {
+        throw new Error('后端没有给出可定稿的候选版本，请重新检查后重试');
+      }
+      await api.selectVoice(item.candidate_voice_id);
+      notice.value = `镜头 ${item.shot_index} 已把最新版本设为最终配音（历史版本保留）。`;
+    } else {
+      await api.generateVoice(item.shot_id, { voice: item.recommended_voice || null });
+      notice.value = `镜头 ${item.shot_index} 已提交补配任务（${item.recommended_voice || '按角色默认音色'}），完成后请重新检查。`;
+    }
+    await Promise.all([loadMissingVoices(true), loadPreflight(), load(true)]);
+    emit('refresh');
+  } catch (e) {
+    error.value = `镜头 ${item.shot_index} 补配未完成：${e.message}`;
+    await loadMissingVoices(true);
+  } finally {
+    busyId.value = '';
+  }
+}
+
+const fillView = computed(() => {
+  if (!fillResult.value) return null;
+  const byIndex = (a, b) => (a.shot_index || 0) - (b.shot_index || 0);
+  return {
+    notice: fillResult.value.notice || '',
+    filled: [...(fillResult.value.filled || [])].sort(byIndex),
+    skipped: [...(fillResult.value.skipped || [])].sort(byIndex),
+    failed: [...(fillResult.value.failed || [])].sort(byIndex),
+  };
+});
 
 async function loadAudioAssets() {
   if (!props.projectId) {
@@ -337,6 +562,9 @@ watch(
   () => {
     listing.value = null;
     preflight.value = null;
+    // 切集后旧的缺音/补配结论必须失效，否则会用上一集的数据误导导出决策
+    missing.value = null;
+    fillResult.value = null;
     notice.value = '';
     error.value = '';
     refreshAll();
@@ -352,13 +580,26 @@ watch(
 
 onMounted(async () => {
   await refreshAll();
+  loadMissingVoices(true);
+  // 补配后配音任务在后台跑：只有**真的还有配音任务在跑**时才轮询清单，
+  // 让「还会缺几镜」真实收敛。
+  //
+  // 为什么不再用 ``unmeasured`` 作为轮询条件：读不出时长（ffprobe 未返回）是
+  // 一个不会自己变好的终态。用它驱动定时器会让页面在生命周期内每 5 秒发一次
+  // 请求，却永远拿到同一份结论 —— 既是无意义请求，也让作者以为系统在「处理」。
+  missingTimer = setInterval(() => {
+    if (hasPendingVoiceJob.value) loadMissingVoices(true);
+  }, 5000);
   // 只有存在进行中任务时才轮询：导出进度来自真实 ffmpeg 输出
   timer = setInterval(() => {
     if (activeJob.value) load(true);
   }, 2000);
 });
 
-onBeforeUnmount(() => clearInterval(timer));
+onBeforeUnmount(() => {
+  clearInterval(timer);
+  clearInterval(missingTimer);
+});
 
 defineExpose({ load, refreshAll });
 </script>
@@ -458,13 +699,18 @@ defineExpose({ load, refreshAll });
           :href="api.exportSubtitleUrl(latestExport.id)"
           download
         >下载外挂字幕</a>
-        <span v-if="latestExport && !latestExport.config?.bgm_asset_id" class="ed-hint">
-          本次成片未混入 BGM
-        </span>
-        <span v-else-if="latestExport?.config?.bgm_asset_id" class="ed-hint">
+        <!--
+          只在这里说「混入了什么」。未混入 BGM 属于降级项，已在下面 latestDegradations
+          列表里如实列出；按钮行再写一遍就是同一结论展示两遍（T6 去重）。
+        -->
+        <span v-if="latestExport?.config?.bgm_asset_id" class="ed-hint">
           已混入 BGM（音量 {{ latestExport.config?.bgm_volume ?? '默认' }}）
         </span>
       </div>
+      <!-- 显式降级：定格图代替视频 / 字幕形态 / 无 BGM，都必须在完成后说清楚 -->
+      <ul v-if="latestDegradations.length" class="ed-degrade">
+        <li v-for="(text, i) in latestDegradations" :key="i">{{ text }}</li>
+      </ul>
     </div>
 
     <div
@@ -513,6 +759,128 @@ defineExpose({ load, refreshAll });
       <ul v-if="expandedPreflight && preflight?.notes?.length" class="ed-notes">
         <li v-for="(note, index) in preflight.notes" :key="index">{{ note }}</li>
       </ul>
+
+    </div>
+
+    <!-- 导出前缺配音清单（T6）：会没声音的镜头 + 一键补配。
+         缺配音不阻断导出（显式降级），但绝不能在作者不知情时静默产出无声片段。 -->
+    <div class="ed-missing" :class="{ alert: needsVoiceAttention }">
+      <div class="ed-missing-head">
+        <div>
+          <strong>缺配音镜头</strong>
+          <p v-if="missingBusy && !missing">正在读取整集配音完整性…</p>
+          <!-- 注意：这里的三个分支必须保持 v-else-if（不能收尾成 v-else），
+               否则会吃掉整条条件链，使后面 missingView.* 的分支变成孤立的 v-else-if。 -->
+          <p v-else-if="missing === null && effectiveMissingCount">
+            独立清单暂不可用，以下结论来自导出前体检：有
+            <strong>{{ effectiveMissingCount }}</strong> 个镜头会没有声音，现在导出会得到无声片段。
+            点「重新检查」可重试。
+          </p>
+          <p v-else-if="missing === null && missingFallback?.unmeasured">
+            独立清单暂不可用，以下结论来自导出前体检：没有缺人声，但有
+            <strong>{{ missingFallback.unmeasured }}</strong> 个镜头读不出配音时长，建议先核对音画长度。
+          </p>
+          <p v-else-if="missing === null">
+            独立清单暂不可用，也无法从导出前体检读到缺音结论。
+            点「重新检查」可重试；在此之前不会假称配音完整。
+          </p>
+          <p v-else-if="missingView.count">
+            有 <strong>{{ missingView.count }}</strong> 个镜头会没有声音，现在导出会得到无声片段。
+          </p>
+          <p v-else-if="missingView.unmeasured">
+            没有人声缺失，但有 <strong>{{ missingView.unmeasured }}</strong> 个镜头读不出配音时长，建议先核对音画长度。
+          </p>
+          <p v-else>
+            {{ missingView.total }} 个镜头中，所有台词镜头都有可播放的定稿配音（无台词
+            {{ missingView.silent }} 镜）。
+          </p>
+        </div>
+        <div class="ed-missing-actions">
+          <button class="btn secondary small" :disabled="missingBusy" @click="loadMissingVoices()">
+            {{ missingBusy ? '检查中…' : '重新检查' }}
+          </button>
+          <button
+            class="btn primary small"
+            :disabled="!!fillDisabledReason"
+            :title="fillDisabledReason || '为缺配音镜头新建配音任务或定稿已有版本'"
+            @click="fillMissingVoices"
+          >
+            {{ fillBusy ? '补配中…' : `一键补配${effectiveMissingCount ? `（${effectiveMissingCount} 镜）` : ''}` }}
+          </button>
+        </div>
+      </div>
+
+      <p v-if="missingView.notice" class="ed-missing-notice">{{ missingView.notice }}</p>
+
+      <!--
+        独立清单接口失败时的兜底：用导出前体检里的同口径结论。
+        注意「独立清单暂不可用，以下结论来自导出前体检」这句只在上面的标题区说一次，
+        这里不再重复——同一句提示连排两遍只会稀释真正要看的内容（T6 去重）。
+      -->
+      <div v-if="missingFallback" class="ed-missing-fallback">
+        <!--
+          只有「同时存在缺音镜头」时才需要单独补一句读不出时长：
+          单纯读不出时长的情况，上面的标题区已经用同一份数据说过了（不重复）。
+        -->
+        <p v-if="missingFallback.unmeasured && missingFallback.count" class="ed-hint">
+          体检口径另计：读不出配音时长 <strong>{{ missingFallback.unmeasured }}</strong> 镜，建议人工核对音画长度。
+        </p>
+        <p v-if="missingFallback.notice">{{ missingFallback.notice }}</p>
+        <ul class="ed-missing-list">
+          <li v-for="item in missingFallback.shots" :key="item.shot_id" :class="item.tone">
+            <span class="ed-missing-index">镜头 {{ item.shot_index }}</span>
+            <span class="ed-missing-status">{{ item.statusLabel }}</span>
+            <span class="ed-missing-reason">{{ item.reason }}</span>
+            <span class="ed-missing-hint">
+              下一步：{{ item.actionLabel }} · 拟用音色 {{ item.recommended_voice || '全局默认' }}
+            </span>
+          </li>
+        </ul>
+      </div>
+
+      <ul v-if="missingView.shots.length" class="ed-missing-list">
+        <li v-for="item in missingView.shots" :key="item.shot_id" :class="item.tone">
+          <span class="ed-missing-index">镜头 {{ item.shot_index }}</span>
+          <span class="ed-missing-status">{{ item.statusLabel }}</span>
+          <span class="ed-missing-reason">{{ item.reason }}</span>
+          <span class="ed-missing-hint">
+            下一步：{{ item.actionLabel }} · 拟用音色 {{ item.recommended_voice || '全局默认' }}
+            <template v-if="item.character_name">（{{ item.character_name }} 的档案音色）</template>
+          </span>
+          <span v-if="item.active_job" class="ed-missing-job">
+            补配任务进行中：{{ item.active_job.progress_message || '排队中' }}
+          </span>
+          <!-- 逐镜补配：真实请求，按钮文案来自后端下发的 action -->
+          <span class="ed-missing-inline">
+            <button
+              v-if="!item.active_job"
+              class="btn secondary small"
+              :disabled="!!busyId"
+              :title="item.hint || '按后端建议的动作补齐这一镜的配音'"
+              @click="fillOne(item)"
+            >
+              {{ busyId === `fill:${item.shot_id}` ? '提交中…' : item.actionLabel }}
+            </button>
+            <span v-else class="ed-hint">等待配音任务结束</span>
+          </span>
+        </li>
+      </ul>
+
+      <div v-if="fillView" class="ed-fill">
+        <p class="ed-fill-notice">{{ fillView.notice }}</p>
+        <ul class="ed-fill-list">
+          <li v-for="item in fillView.filled" :key="`f-${item.shot_id}`" class="ok">
+            镜头 {{ item.shot_index }}：
+            {{ item.action === 'select' ? `已定稿 v${item.voice_version}` : '已提交配音任务' }}
+          </li>
+          <li v-for="item in fillView.skipped" :key="`s-${item.shot_id}`" class="warn">
+            镜头 {{ item.shot_index }} 未处理：{{ item.reason }}
+          </li>
+          <li v-for="item in fillView.failed" :key="`x-${item.shot_id}`" class="danger">
+            镜头 {{ item.shot_index }} 补配失败：{{ item.reason }}
+          </li>
+        </ul>
+      </div>
     </div>
 
     <!-- 导出参数（提交时冻结进任务快照） -->
@@ -731,8 +1099,38 @@ defineExpose({ load, refreshAll });
 .ed-track i{display:block;height:100%;background:var(--accent);transition:width .2s}
 .ed-hint{font-size:11px;color:var(--text-tertiary);line-height:1.6}
 .ed-job .ed-hint{margin:9px 0 0}
+.ed-degrade{margin:10px 0 0;padding:9px 12px 9px 26px;background:#fff6e7;border:1px solid #eed9ac;border-radius:8px;font-size:11px;color:#a15d16;line-height:1.75}
+.ed-degrade li{margin:0}
 .ed-job-actions{display:flex;gap:7px;margin-top:11px}
 .ed-job-error{margin:9px 0 0;font-size:12px}
+.ed-missing{margin-top:12px;padding:13px 14px;border:1px solid var(--border);border-radius:10px;background:var(--page)}
+.ed-missing.alert{border-color:#eed9ac;background:#fffdf7}
+.ed-missing-head{display:flex;justify-content:space-between;gap:12px;align-items:flex-start;flex-wrap:wrap}
+.ed-missing-head strong{font-size:13px}
+.ed-missing-head p{margin:4px 0 0;font-size:12px;color:var(--text-secondary);line-height:1.65}
+.ed-missing-actions{display:flex;gap:8px;flex-wrap:wrap}
+.ed-missing-notice{margin:9px 0 0;font-size:11px;color:#a15d16;line-height:1.65}
+.ed-missing-list{list-style:none;padding:0;margin:9px 0 0;display:flex;flex-direction:column;gap:6px}
+.ed-missing-list li{display:flex;gap:9px;flex-wrap:wrap;align-items:baseline;font-size:11px;padding:7px 10px;border-radius:7px;background:var(--surface);border-left:3px solid var(--border)}
+.ed-missing-list li.danger{border-left-color:#c0392b}
+.ed-missing-list li.warn{border-left-color:#d9a441}
+.ed-missing-index{font-weight:700}
+.ed-missing-status{color:#a3271f;font-weight:600}
+.ed-missing-list li.warn .ed-missing-status{color:#a15d16}
+.ed-missing-reason{color:var(--text-secondary);flex:1 1 220px}
+.ed-missing-hint{color:var(--text-tertiary);flex:1 1 100%;line-height:1.55}
+.ed-missing-job{color:var(--accent);flex:1 1 100%}
+.ed-missing-inline{flex:0 0 auto;margin-left:auto}
+.ed-missing-inline .btn{white-space:nowrap}
+.ed-missing-fallback{margin-top:9px;font-size:11px;background:#fff6e7;border:1px solid #eed9ac;border-radius:8px;padding:9px 11px;color:#a15d16;line-height:1.7}
+.ed-missing-fallback p{margin:0 0 4px}
+.ed-fill{margin-top:10px;border-top:1px dashed var(--border);padding-top:9px}
+.ed-fill-notice{margin:0 0 6px;font-size:11px;color:var(--text-secondary);line-height:1.65}
+.ed-fill-list{list-style:none;padding:0;margin:0;display:flex;flex-direction:column;gap:4px;font-size:11px}
+.ed-fill-list li{padding:4px 8px;border-radius:6px;line-height:1.6}
+.ed-fill-list li.ok{background:#edf8f2;color:#236a47}
+.ed-fill-list li.warn{background:#fff6e7;color:#a15d16}
+.ed-fill-list li.danger{background:#fdecea;color:#a3271f}
 .ed-preflight{margin-top:14px;padding:13px 14px;border:1px solid var(--border);border-radius:10px;background:var(--page)}
 .ed-preflight.ready{border-color:#cee7d9;background:#f5fbf8}
 .ed-preflight-head{display:flex;justify-content:space-between;gap:12px;align-items:flex-start;flex-wrap:wrap}

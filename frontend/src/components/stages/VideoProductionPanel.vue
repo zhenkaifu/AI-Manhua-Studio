@@ -25,6 +25,14 @@
  */
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { api } from '../../services/api';
+import {
+  canGenerateForMix,
+  mixEntryAvailable,
+  mixLacksVideo,
+  mixLacksVoice,
+  mixReadiness,
+  seconds,
+} from './voiceMix';
 
 const props = defineProps({ projectId: { type: String, required: true }, episodeId: { type: String, default: '' } });
 const emit = defineEmits(['error']);
@@ -38,10 +46,42 @@ const editorId = ref('');
 const drafts = ref({});
 const selectedVideos = ref({});
 let timer = null;
+/**
+ * 单镜合音预览（T6）：视频阶段是最需要「听到声音对不对」的地方——
+ * 画面已定稿、配音已定稿，但两者是否搭只有播一遍才知道。
+ * ``mixMap`` 存 mix-info 体检结果，``ready=false`` 时展示后端给的真实原因。
+ */
+const mixMap = ref({});
+const mixBusyId = ref('');
+const mixPlayingId = ref('');
+/** 合并音轨需要 ffmpeg 现场混流：首次播放会有一段真实等待，必须显示加载态。 */
+const mixLoadingId = ref('');
+/**
+ * 合音 MP4 的内联播放地址（T6）：合音结果是「画面 + 配音」的 MP4，
+ * 用 ``<audio>`` 只能听见声音、看不见口型，等于丢了这一阶段最该核对的东西。
+ * 地址取 api.mixPreviewUrl() 绝对地址（vite 无 /api 代理）并加时间戳防缓存。
+ */
+const mixPlayUrl = ref('');
+const mixPlayLoading = ref(false);
+/** 播放失败原因 + 所属镜头：播放器卸载后提示仍要留在卡片上。 */
+const mixPlayError = ref('');
+const mixPlayErrorShotId = ref('');
+/** 合音块里的「一键补配」真实提交态：按钮必须有加载/失败反馈，不做静默请求。 */
+const fillVoiceBusy = ref(false);
 const DEFAULTS = {
   motion_prompt: 'clearly visible natural body movement, gentle blinking, hair and clothes swaying, preserve the original character, outfit, background and composition, static camera',
   negative_prompt: 'camera movement, zoom, scene change, different character, changed outfit, changed background, distorted face, extra limbs, morphing, flicker, blurry, low quality, frozen frame',
   seed: '', size: '512x288', width: 512, height: 288, duration: 3, fps: 8, steps: 8,
+};
+
+/**
+ * 时长出处 ``duration_source`` 的真实枚举（video_generation_service.DURATION_SOURCE_*）。
+ * 未知值一律显示「待定」—— 绝不用「跟随配音」这种听起来更好的措辞去美化事实。
+ */
+const DURATION_SOURCE_LABEL = {
+  voice: '配音实测',
+  script: '剧本时长',
+  missing: '无可用时长',
 };
 
 /** 配音状态的展示文案与色调（后端 status 的原样翻译，不改判）。 */
@@ -52,6 +92,24 @@ const VOICE_LABEL = {
   silent: { tone: 'info', text: '无台词 · 无需配音' },
 };
 
+/**
+ * 面板顶部的模型标识（T6）：**不硬编码模型名**。
+ * 优先取已生成视频那一版冻结的 ``video_model_id`` / ``video_model_version``
+ * （任务快照，事后可回溯）；还没有任何产物时如实显示「尚未生成」，
+ * 而不是把一个写死的模型名当成当前能力展示。
+ */
+const modelBadge = computed(() => {
+  const shots = data.value?.shots || [];
+  for (const shot of shots) {
+    for (const video of shot.videos || []) {
+      if (video.video_model_id) {
+        return `视频模型 · ${video.video_model_id}${video.video_model_version ? ` ${video.video_model_version}` : ''}`;
+      }
+    }
+  }
+  return '视频生成 · 尚未生成产物';
+});
+
 const activeCount = computed(() => data.value?.shots.filter(s => s.active_job).length || 0);
 const readyCount = computed(() => data.value?.shots.filter(s => s.selected_image).length || 0);
 /** 已定稿配音的镜头数（配音先行的进度指标）。 */
@@ -60,6 +118,15 @@ const voicedCount = computed(() => data.value?.shots.filter(s => s.voice_status 
 const unvoicedCount = computed(
   () => data.value?.shots.filter(s => s.voice_status === 'missing').length || 0
 );
+
+/**
+ * 合音缺口的判定全部来自 ``./voiceMix``（纯函数、有单测），这里只做模板适配：
+ * ``mixLacksVoice`` 需要后端体检的 reasons 作为旁证，所以把当前镜头的体检结果
+ * 一并传进去，保证模板里 ``mixLacksVoiceState(shot)`` 的调用点保持简洁。
+ */
+function mixLacksVoiceState(shot) {
+  return mixLacksVoice(shot, mixState(shot));
+}
 
 /** 数字展示：真实数值去尾零；未知一律「—」，绝不显示假 0。 */
 function num(value, digits = 2) {
@@ -142,6 +209,9 @@ async function generate(shot) {
       ? `镜头 ${shot.shot_index} 已加入视频队列（${result.voice_notice}）`
       : `镜头 ${shot.shot_index} 已加入视频队列，时长 ${num(draft(shot).duration)} 秒。`;
     editorId.value = '';
+    // 新视频让已缓存的合音结论与正在播放的临时 MP4 全部过期
+    mixMap.value = {};
+    stopMix();
     await load(true);
   } catch (e) { error.value = e.message; }
   finally { busy.value = false; }
@@ -155,6 +225,9 @@ async function generateAll() {
     const result = await api.generateAllVideos(props.episodeId, { ...params, duration: null });
     notice.value = `已排队 ${result.created.length} 个视频任务，跳过 ${result.skipped.length} 个镜头。`
       + (result.voice_notice ? ` ${result.voice_notice}` : '');
+    // 整集重生成：所有镜头的合音结论都必须重查
+    mixMap.value = {};
+    stopMix();
     await load(true);
   } catch (e) { error.value = e.message; }
   finally { busy.value = false; }
@@ -165,6 +238,35 @@ async function cancel(shot) {
   catch (e) { error.value = e.message; }
   finally { busyId.value = ''; }
 }
+/**
+ * 缺配音的一键补配（T6）：合音块里发现「缺配音」时，真正能推进的动作只有一个
+ * ——给缺配音镜头建配音任务 / 定稿已有版本。入口调用后端 ``fill-missing``，
+ * 由后端决定每镜是「生成」还是「定稿最新版本」，前端只转达结果。
+ * 绝不在这里判断或编造「哪几镜缺音」。
+ */
+async function fillMissingVoice() {
+  if (!props.episodeId) return;
+  fillVoiceBusy.value = true;
+  error.value = '';
+  notice.value = '';
+  try {
+    const result = await api.fillMissingVoices(props.episodeId);
+    // 结果文案以后端 notice 为准（它知道每镜是「生成」还是「定稿」，前端不重复推断）
+    notice.value =
+      (result.notice || `已提交 ${result.filled_count ?? 0} 镜补配`)
+      + (result.failed_count ? `（${result.failed_count} 镜失败，原因见配音工作台）` : '')
+      + ' 配音完成后回来点「重新检查合音条件」即可试听。';
+    // 配音版本变化 → 之前的合音结论全部失效
+    mixMap.value = {};
+    stopMix();
+    await load(true);
+  } catch (e) {
+    error.value = `一键补配失败：${e.message}`;
+  } finally {
+    fillVoiceBusy.value = false;
+  }
+}
+
 /** 失败 / 已取消任务重试：参数沿用任务冻结的快照，结果新增版本不覆盖旧视频。 */
 async function retry(shot) {
   const job = shot.last_job;
@@ -204,23 +306,114 @@ watch(() => props.episodeId, () => {
   data.value = null;
   drafts.value = {};
   selectedVideos.value = {};
+  // 切集必须清空合音结论与正在播放的预览，避免拿上一集的结果误导作者
+  mixMap.value = {};
+  stopMix();
   error.value = '';
   notice.value = '';
   load();
 });
+/** 合音体检缓存读取（未查过时返回「不可用 + 提示先说清条件」）。 */
+function mixState(shot) {
+  return mixReadiness(mixMap.value[shot.shot_id], shot.shot_index);
+}
+
+/**
+ * 合音预览按钮（T6）：先查 mix-info，再决定播放还是如实告知原因。
+ * 预览是后端临时混流的 MP4，不产生版本、不占显存，可反复点。
+ */
+async function toggleMix(shot) {
+  const sid = shot.shot_id;
+  if (mixPlayingId.value === sid) {
+    stopMix();
+    return;
+  }
+  const cached = mixMap.value[sid];
+  if (cached && cached.ready) {
+    playMix(sid);
+    return;
+  }
+  mixBusyId.value = sid;
+  error.value = '';
+  try {
+    const info = await api.mixInfo(sid);
+    mixMap.value = { ...mixMap.value, [sid]: info };
+    const state = mixReadiness(info, shot.shot_index);
+    if (!state.ready) return; // 原因渲染在卡片里，绝不假装播放成功
+    // 后端给的是根相对路径，前端没有 /api 代理，播放必须用绝对地址
+    playMix(sid);
+  } catch (e) {
+    mixMap.value = { ...mixMap.value, [sid]: null };
+    error.value = `合音预览不可用：${e.message}`;
+  } finally {
+    mixBusyId.value = '';
+  }
+}
+
+/**
+ * 打开合音播放器：先清空上一条地址，再写入带时间戳的新地址。
+ * 时间戳不可省——后端每次请求都重新混流，同 URL 会被媒体缓存复用，
+ * 换了配音后仍然播旧文件。
+ */
+function playMix(sid) {
+  stopMix();
+  mixPlayUrl.value = `${api.mixPreviewUrl(sid)}?t=${Date.now()}`;
+  mixPlayLoading.value = true;
+  mixPlayError.value = '';
+  mixPlayErrorShotId.value = '';
+  mixPlayingId.value = sid;
+  mixLoadingId.value = sid;
+}
+
+/** 播放器元数据就绪 → 收掉加载态。 */
+function onMixCanPlay() {
+  mixPlayLoading.value = false;
+  mixLoadingId.value = '';
+}
+
+/** 播放失败：如实提示并作废该镜头的合音结论，避免「看着能播却没声音」。 */
+function onMixPlayError() {
+  const sid = mixPlayingId.value;
+  mixPlayLoading.value = false;
+  mixLoadingId.value = '';
+  // 地址与播放态必须一起复位：模板的卸载条件是
+  // `mixPlayUrl && mixPlayingId === shot.shot_id`，只清 loading 会让这个
+  // 已损坏的 <video> 一直留在页面上，形成「黑框播放器 + 下方提示重新生成」
+  // 自相矛盾的半死 UI。错误文案靠 mixPlayErrorShotId 挂在播放器容器之外，
+  // 所以卸载播放器不影响原因继续显示。
+  mixPlayUrl.value = '';
+  mixPlayingId.value = '';
+  mixPlayError.value = '合音预览播放失败：临时文件可能已过期，请点击「合音预览」重新生成。';
+  mixPlayErrorShotId.value = sid;
+  if (sid) mixMap.value = { ...mixMap.value, [sid]: null };
+}
+
+/** 关闭播放器：清地址即卸载 <video>。 */
+function stopMix() {
+  mixPlayUrl.value = '';
+  mixPlayLoading.value = false;
+  mixPlayError.value = '';
+  mixPlayErrorShotId.value = '';
+  mixPlayingId.value = '';
+  mixLoadingId.value = '';
+}
+
 onMounted(() => {
   load();
   // 有排队/运行中的任务时轮询；完成后自动停（不再空转请求）
   timer = setInterval(() => { if (activeCount.value) load(true); }, 2000);
 });
-onBeforeUnmount(() => clearInterval(timer));
+onBeforeUnmount(() => {
+  clearInterval(timer);
+  stopMix();
+});
 </script>
 
 <template>
   <section class="video-production">
     <div class="video-heading">
       <div>
-        <span>LTX-VIDEO · 2B</span>
+        <span>{{ modelBadge }}</span>
         <h3>让定稿分镜动起来</h3>
         <p>
           以定稿图为首帧生成 MP4。时长默认跟随该镜头的配音实测时长；
@@ -233,7 +426,10 @@ onBeforeUnmount(() => clearInterval(timer));
     <div class="video-summary">
       <span><strong>{{ readyCount }}</strong> / {{ data?.shots.length || 0 }} 个镜头已定稿</span>
       <span><strong>{{ voicedCount }}</strong> 个镜头已定稿配音</span>
-      <span>默认 512×288 · 8 Steps · 时长取配音建议值</span>
+      <span>
+        默认 {{ DEFAULTS.width }}×{{ DEFAULTS.height }} · {{ DEFAULTS.steps }} Steps ·
+        有实测配音时取配音建议时长，否则沿用剧本时长
+      </span>
       <span v-if="activeCount" class="active">{{ activeCount }} 个视频任务进行中</span>
     </div>
 
@@ -282,11 +478,24 @@ onBeforeUnmount(() => clearInterval(timer));
                   {{ shot.suggested_shot_duration == null ? '—' : `${num(shot.suggested_shot_duration, 0)} 秒` }}
                 </strong>
               </span>
+              <!-- 时长出处：后端 duration_source 的真实枚举（voice / script / missing） -->
+              <span>
+                生成时长出处
+                <strong>{{ DURATION_SOURCE_LABEL[shot.duration_source] || '待定' }}</strong>
+              </span>
             </div>
             <!-- 后端给的可操作提示原样展示（缺配音 / 未定稿 / 读不出时长） -->
             <p v-if="shot.voice_notice" class="vh-notice">{{ shot.voice_notice }}</p>
             <p v-else-if="shot.voice_status === 'ready'" class="vh-notice ok">
               时长由 ffprobe 实测；生成视频时默认使用这个建议时长，画面不会被台词顶穿。
+            </p>
+            <!--
+              时长同步提醒（T6）：后端已下发 duration_sync_notice
+              （配音实测时长与剧本时长不一致时给的可操作下一步）。
+              不展示它就等于让作者带着错误的镜头时长去生成视频。
+            -->
+            <p v-if="shot.duration_sync_notice" class="vh-notice warn">
+              {{ shot.duration_sync_notice }}
             </p>
           </div>
 
@@ -376,7 +585,119 @@ onBeforeUnmount(() => clearInterval(timer));
             <button class="btn secondary" :disabled="!shot.selected_image || busy || !!shot.active_job" @click="editorId = editorId === shot.shot_id ? '' : shot.shot_id; draft(shot)">{{ editorId === shot.shot_id ? '收起参数' : 'Motion / 参数' }}</button>
             <button v-if="!shot.active_job" class="btn primary" :disabled="!shot.selected_image || busy" @click="generate(shot)">{{ shot.videos.length ? '重新生成视频' : '生成视频' }}</button>
             <button v-else class="btn danger" :disabled="busyId === shot.active_job.id" @click="cancel(shot)">{{ busyId === shot.active_job.id ? '正在停止…' : '停止生成' }}</button>
+            <!--
+              单镜合音预览（T6）：画面定稿 + 配音定稿后，播一遍确认声画是否搭。
+              无台词镜头（voice_status=silent）后端没有可混音的音频，混音永远做不出来，
+              所以这里不给按钮，只留一句说明——否则就是必然落空的死按钮。
+            -->
+            <button
+              v-if="mixEntryAvailable(shot)"
+              class="btn secondary"
+              :disabled="mixBusyId === shot.shot_id"
+              :title="mixState(shot).ready ? '播放该镜头的画面+配音合音预览（临时文件，不产生版本）' : (mixState(shot).reasons[0] || '先检查合音条件')"
+              @click="toggleMix(shot)"
+            >
+              {{
+                mixBusyId === shot.shot_id
+                  ? '检查合音条件…'
+                  : mixLoadingId === shot.shot_id
+                    ? '合成中…'
+                    : mixPlayingId === shot.shot_id
+                      ? '停止合音预览'
+                      : '合音预览'
+              }}
+            </button>
+            <span v-else class="param-hint">
+              无台词镜头没有可混音的音频，合音预览只在有配音的镜头上可用（本镜可直接导出静音画面）。
+            </span>
           </div>
+
+          <!-- 合音条件：要么给出可播放结论，要么如实说明缺什么（不留死按钮） -->
+          <div v-if="mixMap[shot.shot_id] !== undefined && !mixState(shot).ready" class="mix-block">
+            <strong>暂时不能播放合音预览</strong>
+            <ul>
+              <li v-for="(reason, i) in mixState(shot).reasons" :key="i">{{ reason }}</li>
+            </ul>
+            <p>合音预览只做本地音视频混流，不调用生成模型、不占用显存，也不会产生新版本。</p>
+            <!--
+              说完「为什么不能播」必须给出真能点的下一步，否则就是死 UI（T6）。
+              缺口分两种，各自只给对应的动作，绝不给「缺配音却让你重新生视频」的误导：
+                * 缺配音（有台词没配音）→ 一键补配 + 重新检查；
+                * 缺视频（有定稿图、无进行中任务）→ 生成/重新生成视频 + 重新检查；
+                * 缺定稿图 → 只说明要回上一步选图，不给假按钮。
+            -->
+            <div class="mix-actions">
+              <button class="btn ghost" :disabled="mixBusyId === shot.shot_id" @click="toggleMix(shot)">
+                {{ mixBusyId === shot.shot_id ? '检查中…' : '重新检查合音条件' }}
+              </button>
+              <button
+                v-if="mixLacksVoiceState(shot)"
+                class="btn secondary"
+                :disabled="fillVoiceBusy || !!shot.active_job"
+                :title="
+                  shot.active_job
+                    ? '该镜头已有配音任务在进行，等它结束再检查合音条件'
+                    : '为整集缺配音的镜头提交补配（已有版本则定稿最新版本）'
+                "
+                @click="fillMissingVoice()"
+              >
+                {{ fillVoiceBusy ? '正在补配…' : '一键补配缺配音镜头' }}
+              </button>
+              <button
+                v-if="canGenerateForMix(shot)"
+                class="btn secondary"
+                :disabled="busy || !!shot.active_job"
+                @click="generate(shot)"
+              >
+                {{ shot.videos.length ? '重新生成视频' : '先按当前条件生成视频' }}
+              </button>
+              <!--
+                提示的优先级即「最该先解决的那件事」，顺序不能随意调换：
+                缺配音 → 进行中任务 → 缺定稿图。否则「有任务在跑」的镜头会被
+                误报成「还没有定稿图」（分支顺序写错就会给出完全错误的下一步）。
+              -->
+              <span v-if="mixLacksVoiceState(shot)" class="param-hint">
+                镜头 {{ shot.shot_index }} 缺定稿配音，所以合不出人声：补配完成后回来点「重新检查合音条件」即可试听。
+              </span>
+              <span v-else-if="shot.active_job" class="param-hint">
+                该镜头有任务在进行中（{{ shot.active_job.progress_message || '排队中' }}），等它结束（或先停止）再检查合音条件。
+              </span>
+              <span v-else-if="mixLacksVideo(shot) && !shot.selected_image" class="param-hint">
+                镜头 {{ shot.shot_index }} 还没有定稿图，无法生成视频：请回到「图像审核」确定最终图片。
+              </span>
+            </div>
+          </div>
+          <div v-else-if="mixState(shot).ready" class="mix-ready">
+            合音条件已就绪：画面 {{ seconds(mixState(shot).videoDuration) }} 秒 · 配音
+            {{ seconds(mixState(shot).voiceDuration) }} 秒
+            <template v-if="mixState(shot).fellBack">（配音未定稿，用最新版本兜底）</template>
+          </div>
+
+          <!-- 合音播放器（T6）：真实「画面+配音」MP4，用 <video> 才能核对口型 -->
+          <div v-if="mixPlayUrl && mixPlayingId === shot.shot_id" class="mix-player">
+            <div class="mix-player-head">
+              <strong>镜头 {{ shot.shot_index }} 合音预览</strong>
+              <span v-if="mixPlayLoading" class="param-hint">正在混流并加载…（纯 CPU，不占用显存）</span>
+              <button class="btn ghost" @click="stopMix">关闭预览</button>
+            </div>
+            <video
+              :key="mixPlayUrl"
+              :src="mixPlayUrl"
+              controls
+              playsinline
+              preload="metadata"
+              class="mix-video"
+              @canplay="onMixCanPlay"
+              @loadedmetadata="onMixCanPlay"
+              @error="onMixPlayError"
+            ></video>
+            <p class="param-hint">临时文件：每次播放都会重新混流，不落库、不产生版本。</p>
+          </div>
+
+          <!-- 播放失败提示挂在常驻区域：播放器已卸载，原因仍要说清 -->
+          <p v-if="mixPlayError && mixPlayErrorShotId === shot.shot_id" class="mix-error">
+            {{ mixPlayError }}
+          </p>
         </div>
       </article>
     </div>
@@ -407,6 +728,14 @@ onBeforeUnmount(() => clearInterval(timer));
 .vf-state{font-size:10px;padding:3px 8px;border-radius:99px;background:#fff0ef;color:#a23b35;white-space:nowrap}
 .vf-state.cancelled{background:#f3f4f6;color:#6b7280}
 .vf-msg{flex:1 1 220px;color:var(--text-secondary);line-height:1.6}
+.mix-block{margin-top:9px;font-size:11px;background:#fff6e7;border:1px solid #eed9ac;border-radius:8px;padding:9px 11px;color:#a15d16;line-height:1.7}.mix-block ul{margin:5px 0;padding-left:16px}.mix-block p{margin:4px 0 0;color:#8a6a3a}
+.mix-actions{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:8px}
+.mix-actions .param-hint{margin:0;flex:1 1 220px}
+.vh-notice.warn{color:#a15d16}.mix-ready{margin-top:9px;font-size:11px;color:#236a47;background:#f3faf6;border:1px solid #cee7d9;border-radius:8px;padding:8px 11px}
+.mix-player{margin-top:10px;border:1px solid #e3e8ef;border-radius:10px;padding:10px;background:#fff}
+.mix-player-head{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:8px}
+.mix-video{width:100%;max-width:520px;border-radius:8px;background:#000;display:block}
+.mix-error{margin:6px 0 0;font-size:11px;color:#c0392b}
 .video-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:12px}.video-actions .btn{font-size:11px;padding:8px 12px}.btn.danger{background:#fff0ef;color:#a23b35;border:1px solid #f0d0cc}.btn.small{font-size:11px;padding:6px 10px}
 .motion-editor{padding:12px;background:var(--page);border-radius:9px}.motion-editor>label{display:block;font-size:11px;color:var(--text-secondary);margin-bottom:10px}.motion-editor textarea{width:100%;margin-top:5px;font-size:12px;line-height:1.5}.video-params{display:grid;grid-template-columns:repeat(3,1fr);gap:9px}.video-params label{font-size:10px;color:var(--text-secondary)}.video-params input,.video-params select{width:100%;margin-top:4px;min-height:34px;font-size:11px}.param-hint{display:block;margin-top:4px;font-size:10px;color:var(--text-tertiary)}.param-hint.ok{color:#236a47}.adopt-btn{margin-top:9px}.video-empty{padding:40px;text-align:center;color:var(--text-secondary)}
 @media(max-width:700px){.video-heading{align-items:flex-start;flex-direction:column}.video-heading .btn{width:100%}.video-summary{flex-wrap:wrap;gap:8px 14px}.video-summary .active{margin-left:0}.video-shot{grid-template-columns:1fr}.shot-source{max-width:320px}.video-params{grid-template-columns:repeat(2,1fr)}.video-meta a{margin-left:0}.vh-lead{margin-left:0}}

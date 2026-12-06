@@ -151,9 +151,37 @@ export const api = {
   retryVoiceJob: (jid) => req(`/voice-jobs/${jid}/retry`, { method: "POST" }),
   voiceFileUrl: (vid) => `${API}/voices/${vid}/file`,
 
+  // T6：导出前缺配音体检 + 一键补配 + 单镜合音预览
+  //   /episodes/{id}/voices/missing → {count, unmeasured_count, shots[], notice,
+  //                                    fill_url, fill_available, voiced_shot_count, ...}
+  //   /episodes/{id}/voices/fill-missing → {requested_count, filled_count,
+  //                                    skipped_count, failed_count, filled/skipped/failed}
+  // 两个接口都只做转达：前端不自行推断「谁缺配音」，也不伪造补配进度。
+  missingVoices: (eid) => req(`/episodes/${eid}/voices/missing`),
+  fillMissingVoices: (eid) =>
+    req(`/episodes/${eid}/voices/fill-missing`, { method: "POST" }),
+  //   /shots/{id}/mix-info → {ready, preview_url, reasons[], notice, has_dialogue,
+  //                           voice_version, voice_duration, video_duration,
+  //                           fill_url, cpu_only, notice_about_gpu}
+  // ready=false 时 reasons 就是「为什么不能试听」，前端据此渲染原因而不是死按钮。
+  mixInfo: (sid) => req(`/shots/${sid}/mix-info`),
+  // 合音预览是一次性临时 MP4（纯 CPU 混流，不占显存），只做播放、不产生任何版本。
+  mixPreviewUrl: (sid) => `${API}/shots/${sid}/mix-preview`,
+
   // 只读解析：该镜头默认会用哪个音色、为什么（角色默认 / 全局默认 / 显式），
   // 供角色档案改过音色后即时刷新提示，不创建任务、不改任何记录。
   voiceResolution: (sid) => req(`/shots/${sid}/voice-resolution`),
+
+  // 整集配音总览（配音工作台的数据源）：
+  //   {episode_id,title,default_voice,shots[],selected_total_duration,
+  //    voiced_count,needs_sync_count,suggested_total_duration,
+  //    shot_total_duration,episode_total_duration, voice_tail_padding,timing_tolerance}
+  // 逐镜：shot_id/shot_index/duration/dialogue/has_dialogue/recommended_voice/
+  //   recommended_voice_source/character_name/voices[]/selected_voice_id/
+  //   active_job/last_job/timing{shot_duration,voice_fell_back,voice_is_selected}/
+  //   voice_duration/suggested_duration/suggested_shot_duration/duration_delta/needs_sync
+  // 前端逐镜音色下拉的默认值 = recommended_voice（角色档案 → 全局默认），
+  // 只有作者显式点选才改成别的音色，绝不整集强套同一个声音。
 
   // 配音时长 ↔ 镜头时长同步（T1 后端接口）
   //   shotVoiceTiming → {shot_duration, voice_duration, suggested_duration,
@@ -195,6 +223,12 @@ export const api = {
   },
 
   // Video Generation（Stage 8）
+  //   shots[]: shot_id/shot_index/description/duration/dialogue/selected_image/
+  //     active_job/last_job/videos[]/voice_status/voice_id/voice_version/
+  //     voice_duration/voice_notice/suggested_duration/suggested_shot_duration/
+  //     needs_duration_sync/duration_sync_notice/duration_source
+  // duration_source 是真实枚举 voice|script|missing（任务快照同口径），
+  // 前端只做翻译，不自行推断「会不会跟着配音走」。
   episodeVideos: (eid) => req(`/episodes/${eid}/videos`),
   generateVideo: (sid, data) => json("POST", `/shots/${sid}/generate-video`, data),
   generateAllVideos: (eid, data) => json("POST", `/episodes/${eid}/generate-videos`, data),
