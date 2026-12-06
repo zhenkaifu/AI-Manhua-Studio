@@ -51,6 +51,78 @@ class EpisodeExportRequest(BaseModel):
         default=True,
         description="优先使用分镜视频；为 false 时一律用定稿图片定格（便于对比）",
     )
+    profile_id: str | None = Field(
+        default=None,
+        description=(
+            "本次导出使用的成套算力/模型档位（如 local_dev / cloud_hq）。"
+            "未知档位名直接 400，绝不回退默认档；留空则按当前配置"
+        ),
+    )
+    fast_recompose: bool = Field(
+        default=False,
+        description=(
+            "快速重合片：未变更镜头直接复用片段缓存，只重渲染改动过的镜头。"
+            "没有历史成片时等价于完整导出"
+        ),
+    )
+
+
+class ShotReworkRequest(BaseModel):
+    """单镜定向重做参数：``action`` 决定其余字段的语义。
+
+    ``image``：可传 prompt / negative_prompt / seed / steps / width / height；
+    ``video``：可传 motion_prompt / negative_prompt / seed / width / height / fps / steps；
+    ``voice``：可传 text / voice（不传则用镜头台词与角色默认音色）；
+    ``duration``：必须传 ``duration``（整数秒）。
+    """
+
+    action: str = Field(description="重做动作：image / video / voice / duration")
+    prompt: str | None = Field(default=None, description="图片 Prompt（action=image）")
+    negative_prompt: str | None = Field(default=None, description="反向 Prompt")
+    seed: int | None = Field(default=None, ge=0, description="随机种子")
+    steps: int | None = Field(default=None, ge=1, le=60, description="采样步数")
+    width: int | None = Field(default=None, ge=256, le=2048, description="生成宽度")
+    height: int | None = Field(default=None, ge=256, le=2048, description="生成高度")
+    fps: int | None = Field(default=None, ge=4, le=24, description="视频帧率（action=video）")
+    # 范围不在 Pydantic 层做：越界要返回可读的**中文** 400（含合法区间说明），
+    # 而不是 Pydantic 的结构化英文 422。校验口径见
+    # ``episode_export_service.rework_shot``（1–600 秒）。
+    duration: int | None = Field(
+        default=None, description="镜头时长整数秒（action=duration，合法 1–600）"
+    )
+    motion_prompt: str | None = Field(default=None, description="运动描述（action=video）")
+    text: str | None = Field(default=None, description="配音文本（action=voice）")
+    voice: str | None = Field(default=None, description="音色（action=voice）")
+    profile_id: str | None = Field(
+        default=None, description="成套算力/模型档位（action=image / video）"
+    )
+
+
+class FastRecomposeRequest(BaseModel):
+    """快速重合片参数：全部可省略，省略时**沿用最新成片冻结的参数**。
+
+    为什么默认沿用旧成片而不是当前配置：用户只想改一个镜头，
+    不希望整集画幅、字幕方式、BGM 跟着变。
+    """
+
+    subtitle_mode: str | None = Field(
+        default=None, description="字幕方式（省略则沿用上一版成片）"
+    )
+    bgm_asset_id: str | None = Field(
+        default=None, description="背景音乐素材 ID（省略则沿用上一版成片）"
+    )
+    bgm_volume: float | None = Field(
+        default=None, ge=0.0, le=1.0, description="背景音乐音量（省略则沿用上一版成片）"
+    )
+    prefer_video: bool | None = Field(
+        default=None, description="是否优先用分镜视频（省略则沿用上一版成片）"
+    )
+    profile_id: str | None = Field(
+        default=None, description="成套算力/模型档位（省略则沿用上一版成片）"
+    )
+    width: int | None = Field(default=None, ge=256, le=3840, description="成片宽度")
+    height: int | None = Field(default=None, ge=256, le=2160, description="成片高度")
+    fps: int | None = Field(default=None, ge=8, le=60, description="成片帧率")
 
 
 @router.get("/export-config")
@@ -126,6 +198,8 @@ def create_export(
         bgm_asset_id=payload.bgm_asset_id,
         bgm_volume=payload.bgm_volume,
         prefer_video=payload.prefer_video,
+        profile_id=payload.profile_id,
+        fast_recompose=payload.fast_recompose,
     )
 
 
@@ -166,6 +240,84 @@ def mix_preview_info(shot_id: str, db: Session = Depends(get_db)):
     供前端在渲染按钮前就给出可操作提示，避免「死按钮」。
     """
     return episode_export_service.mix_preview_readiness(db, shot_id)
+
+
+@router.get("/episodes/{episode_id}/timeline")
+def episode_timeline(
+    episode_id: str,
+    prefer_video: bool = True,
+    db: Session = Depends(get_db),
+):
+    """整集时间轴逐镜明细（纯读，不建任务、不生成文件）。
+
+    逐镜返回累计起止时间、图片/视频/配音预览 URL、台词、显式降级标签
+    （``degradations``）、相对最新成片的改动标记（``changed_since_export``）
+    与逐动作阻塞原因（``blockers``）。前端据此渲染时间轴与「局部重做」按钮，
+    不需要自己去拼业务规则，也不会出现点了没反应的死按钮。
+    """
+    return episode_export_service.get_episode_timeline(
+        db, episode_id, prefer_video=prefer_video
+    )
+
+
+@router.post("/episodes/{episode_id}/fast-recompose")
+def episode_fast_recompose(
+    episode_id: str,
+    data: FastRecomposeRequest | None = None,
+    db: Session = Depends(get_db),
+):
+    """快速重合片：沿用上一版成片参数，仅重渲染变更镜头并新增版本（vN+1）。
+
+    未变更镜头直接复用片段缓存（``temp/segment_cache/``），成片与前版本并存，
+    绝不覆盖。没有历史成片时返回 409 并提示先完整导出一次。
+    """
+    payload = data or FastRecomposeRequest()
+    return episode_export_service.fast_recompose(
+        db,
+        episode_id,
+        subtitle_mode=payload.subtitle_mode,
+        bgm_asset_id=payload.bgm_asset_id,
+        bgm_volume=payload.bgm_volume,
+        prefer_video=payload.prefer_video,
+        profile_id=payload.profile_id,
+        width=payload.width,
+        height=payload.height,
+        fps=payload.fps,
+    )
+
+
+@router.post("/shots/{shot_id}/rework")
+def shot_rework(
+    shot_id: str,
+    data: ShotReworkRequest,
+    db: Session = Depends(get_db),
+):
+    """单镜定向重做：image / video / voice / duration。
+
+    前置条件不满足时直接返回可操作的中文错误（本层不做业务判断，
+    全部规则在 ``episode_export_service.rework_shot``）：
+        * 该集整集导出进行中 → 409；
+        * 该镜头已有进行中任务 → 409；
+        * 无定稿图却要重做视频 → 409；无台词却要重配音 → 400；
+        * 时长非法或缺失 → 400。
+    """
+    return episode_export_service.rework_shot(
+        db,
+        shot_id,
+        data.action,
+        prompt=data.prompt,
+        negative_prompt=data.negative_prompt,
+        seed=data.seed,
+        steps=data.steps,
+        width=data.width,
+        height=data.height,
+        fps=data.fps,
+        duration=data.duration,
+        motion_prompt=data.motion_prompt,
+        text=data.text,
+        voice=data.voice,
+        profile_id=data.profile_id,
+    )
 
 
 @router.get("/episodes/{episode_id}/exports")

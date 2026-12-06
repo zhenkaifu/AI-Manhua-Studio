@@ -26,7 +26,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import shutil
 import time
 import uuid
 from datetime import datetime, timezone
@@ -45,6 +47,11 @@ from app.core.paths import (
     TraversalPathError,
     get_storage,
     temp_dir,
+)
+from app.core.profiles import (
+    DEFAULT_PROFILE_NAME,
+    freeze_profile_snapshot,
+    resolve_profile,
 )
 from app.database.models import (
     Asset,
@@ -81,6 +88,36 @@ CONCAT_WEIGHT = 0.05
 #: 版本号冲突时的重试次数（唯一索引兜底并发导出）。
 VERSION_RETRY = 5
 
+#: 显式降级枚举：**每一类都影响成片观感**，必须冻结进成片 notes 并在前端可见。
+#: 这里用枚举而不是自由文本，是为了让时间轴接口与前端能做条件渲染（而不是正则猜中文）。
+DEGRADATION_STILL_IMAGE = "still_image_fallback"        # 没有分镜视频，用定稿图定格
+DEGRADATION_SILENT_MISSING = "silent_missing_voice"     # 有台词但没有可用配音
+DEGRADATION_SILENT_SCRIPT = "silent_no_dialogue"        # 镜头本来就没有台词
+DEGRADATION_VOICE_FALLBACK = "voice_unselected_fallback"  # 未选定稿，用了最新配音版本
+DEGRADATION_VOICE_EXTENDED = "voice_extended_duration"  # 台词比剧本长，镜头被拉长
+
+#: 降级枚举 -> 中文标签（前端直接展示，不需要自己维护一套翻译）。
+DEGRADATION_LABELS: dict[str, str] = {
+    DEGRADATION_STILL_IMAGE: "定稿图定格（该镜还没有分镜视频）",
+    DEGRADATION_SILENT_MISSING: "无人声（有台词但缺可用配音）",
+    DEGRADATION_SILENT_SCRIPT: "无台词（剧本未写台词，本来无需配音）",
+    DEGRADATION_VOICE_FALLBACK: "未选定稿，使用最新配音版本",
+    DEGRADATION_VOICE_EXTENDED: "镜头已拉长以容纳超长台词",
+}
+
+#: 片段缓存在 ``get_storage(SCOPE_TEMP)`` 下的固定子目录。
+#: 单镜局部重做后「快速重合片」靠它直接复用未变更镜头的片段 MP4，
+#: 只重渲染真正改动过的那几镜，避免整集重复编码。
+#:
+#: 命名刻意不用 ``export_`` 前缀：``ff.make_workdir`` 的导出工作目录叫
+#: ``export_<job>_xxx``，而「导出结束后 temp/ 不许留下工作目录」是既有约定
+#: （:func:`run_job` 的 ``finally`` 会清理）。缓存是**有意保留**的产物，
+#: 换个前缀就能让「残渣检查」继续只针对真正的工作目录。
+SEGMENT_CACHE_DIR = "segment_cache"
+
+#: 缓存片段的有效性下限：至少要有可解码的视频流，且时长为正。
+CACHE_MIN_DURATION = 0.05
+
 
 # ------------------------------------------------------------------ 素材解析
 
@@ -113,6 +150,18 @@ def _asset_path(asset: Asset | None) -> Path | None:
     ffmpeg 读到项目外的文件。
     """
     return asset_service.resolve_asset_file(asset)
+
+
+def _asset_url(asset_id: str | None) -> str | None:
+    """素材的浏览器可播地址（走通用资产端点）。
+
+    为什么不在响应里放磁盘路径：前端只需要一个能播放的 URL，
+    暴露 ``data/projects/...`` 这类相对路径既没有用处，也会随存储抽象
+    （对象存储）失效。统一由接口层按 ID 提供文件。
+    """
+    if not asset_id:
+        return None
+    return f"{settings.api_prefix}/assets/{asset_id}/file"
 
 
 # ------------------------------------------------------------------ BGM 校验
@@ -272,16 +321,22 @@ def build_manifest(db: Session, episode: Episode, *, prefer_video: bool = True) 
     #: 由作者决定是否接受无声，因此只提醒、不阻断，且必须显式写进成片 notes。
     missing_voice: list[dict] = []
     video_count = image_count = voice_count = 0
+    #: 时间轴游标：逐镜累加「实际片段时长」，是 start_time/end_time 的唯一来源。
+    cursor = 0.0
 
     for shot in shots:
         planned = max(MIN_SEGMENT_SECONDS, float(shot.duration or 0))
-        video, video_path = _latest_video(db, shot.id) if prefer_video else (None, None)
-        image, image_path = None, None
-        if video_path is None:
-            image = _selected_image(db, shot.id)
-            image_path = _asset_path(db.get(Asset, image.asset_id)) if image else None
+        # 定稿图与分镜视频**始终各自解析一次**：``prefer_video`` 只决定「用哪一个
+        # 作为成片渲染主源」，绝不决定「查不查」。
+        # 旧写法只在没有视频时才查定稿图，导致真实场景里「既有定稿图又有分镜视频」
+        # 的镜头在时间轴里丢掉 image_url，下游据此误判 has_image=False，把本来
+        # 完全可用的「重做分镜视频」锁死成假阻塞（并给出「请先选图」的错误提示）。
+        video, video_path = _latest_video(db, shot.id)
+        image = _selected_image(db, shot.id)
+        image_path = _asset_path(db.get(Asset, image.asset_id)) if image else None
+        video_in_plan = bool(prefer_video and video_path is not None)
 
-        if video_path is not None:
+        if video_in_plan:
             source_kind, asset_id, rel_path, video_id = (
                 "video", video.asset_id, video_path, video.id,
             )
@@ -291,16 +346,29 @@ def build_manifest(db: Session, episode: Episode, *, prefer_video: bool = True) 
                 "image", image.asset_id, image_path, None,
             )
             image_count += 1
-            notes.append(
-                f"镜头 {shot.shot_index} 还没有分镜视频，使用定稿图片定格 "
-                f"{planned:.1f} 秒（生成视频后重新导出即可用上动态）"
-            )
+            if video_path is not None:
+                # 视频其实存在，只是本次选了「仅用定稿图」：如实说明原因，
+                # 不能写成「还没有分镜视频」（那会让作者以为视频丢了）。
+                notes.append(
+                    f"镜头 {shot.shot_index} 本次按「仅用定稿图」导出，使用定稿图片定格 "
+                    f"{planned:.1f} 秒（该镜已有分镜视频，切回视频优先即可用上动态）"
+                )
+            else:
+                notes.append(
+                    f"镜头 {shot.shot_index} 还没有分镜视频，使用定稿图片定格 "
+                    f"{planned:.1f} 秒（生成视频后重新导出即可用上动态）"
+                )
         else:
             missing.append(
                 {
                     "shot_id": shot.id,
                     "shot_index": shot.shot_index,
-                    "reason": "既没有分镜视频，也没有选定的定稿图片",
+                    "reason": (
+                        "既没有分镜视频，也没有选定的定稿图片"
+                        if video_path is None
+                        else "本次选择了「仅用定稿图」，但该镜还没有选定定稿图片"
+                             "（该镜已有分镜视频，切回视频优先即可导出）"
+                    ),
                 }
             )
             continue
@@ -354,6 +422,22 @@ def build_manifest(db: Session, episode: Episode, *, prefer_video: bool = True) 
             # 无台词镜头本来就不需要配音，如实说明「无需配音」而不是报成缺音。
             notes.append(f"镜头 {shot.shot_index} 没有台词，无需配音，该镜头为静音")
 
+        # 显式降级的**机器可读**清单：与 notes 里的中文说明一一对应，
+        # 但它是枚举值，前端可以直接按类型渲染标签与补救入口（不需要匹配中文）。
+        degradations: list[str] = []
+        if source_kind == "image":
+            degradations.append(DEGRADATION_STILL_IMAGE)
+        if voice_path is not None:
+            if fell_back:
+                degradations.append(DEGRADATION_VOICE_FALLBACK)
+            if voice_duration and voice_duration + VOICE_TAIL_PADDING > planned:
+                degradations.append(DEGRADATION_VOICE_EXTENDED)
+        elif (shot.dialogue or "").strip():
+            degradations.append(DEGRADATION_SILENT_MISSING)
+        else:
+            degradations.append(DEGRADATION_SILENT_SCRIPT)
+
+        segment_seconds = round(max(MIN_SEGMENT_SECONDS, segment), 3)
         plan.append(
             {
                 "shot_id": shot.id,
@@ -367,15 +451,46 @@ def build_manifest(db: Session, episode: Episode, *, prefer_video: bool = True) 
                 "rel_path": asset_service.media_relative(rel_path),
                 "shot_video_id": video_id,
                 "planned_duration": round(planned, 3),
-                "segment_duration": round(max(MIN_SEGMENT_SECONDS, segment), 3),
+                "segment_duration": segment_seconds,
                 "voice_id": voice.id if voice else None,
                 "voice_version": voice.version if voice else None,
                 "voice_duration": voice_duration,
                 "voice_rel_path": (
                     asset_service.media_relative(voice_path) if voice_path else None
                 ),
+                # ---- 时间轴：累计起止点（与 _subtitles 用同一套口径，
+                # 由 segment_duration 逐镜累加而来，因此时间轴与字幕绝对一致）
+                "start_time": round(cursor, 3),
+                "end_time": round(cursor + segment_seconds, 3),
+                # ---- 预览资产：前端可直接 <img>/<video>/<audio> 播放，
+                # 全部走通用资产端点（不暴露真实磁盘路径，也不含任何凭据）
+                "image_asset_id": image.asset_id if image_path is not None else None,
+                "image_url": (
+                    _asset_url(image.asset_id)
+                    if image_path is not None and image is not None else None
+                ),
+                "video_asset_id": video.asset_id if video_path is not None else None,
+                "video_url": (
+                    _asset_url(video.asset_id)
+                    if video_path is not None and video is not None else None
+                ),
+                # ---- 素材**是否存在**（与「本次用哪个渲染」解耦）
+                # 时间轴据此判断「重做分镜视频」的前置条件：既有定稿图又有视频的
+                # 镜头必须两项都为 True，否则会把本来可用的动作误锁成不可点。
+                "has_image": image_path is not None,
+                "has_video": video_path is not None,
+                "voice_asset_id": voice.asset_id if voice else None,
+                "voice_url": (
+                    _asset_url(voice.asset_id)
+                    if voice_path is not None and voice is not None else None
+                ),
+                "degradations": degradations,
+                "degradation_labels": [
+                    DEGRADATION_LABELS[item] for item in degradations
+                ],
             }
         )
+        cursor += segment_seconds
 
     if missing_voice:
         notes.append(
@@ -384,6 +499,10 @@ def build_manifest(db: Session, episode: Episode, *, prefer_video: bool = True) 
             + "、".join(str(item["shot_index"]) for item in missing_voice)
             + "），成片对应片段将没有声音；可用一键补配接口补齐后重新导出"
         )
+    degradation_counts: dict[str, int] = {}
+    for item in plan:
+        for tag in item["degradations"]:
+            degradation_counts[tag] = degradation_counts.get(tag, 0) + 1
     return {
         "shots": plan,
         "notes": notes,
@@ -393,6 +512,13 @@ def build_manifest(db: Session, episode: Episode, *, prefer_video: bool = True) 
         "video_count": video_count,
         "image_count": image_count,
         "voice_count": voice_count,
+        # 整集层面的降级汇总：前端顶部横幅直接读它，不需要自己遍历镜头。
+        "degradations": degradation_counts,
+        "degradation_labels": {
+            tag: DEGRADATION_LABELS[tag]
+            for tag in degradation_counts
+            if tag in DEGRADATION_LABELS
+        },
     }
 
 
@@ -808,6 +934,55 @@ def _active_job(db: Session, episode_id: str) -> GenerationJob | None:
     )
 
 
+def _frozen_profile(profile_id: str | None) -> dict | None:
+    """冻结成套 Profile 快照（``profile_id`` 为 None 时不冻结，保持历史行为）。
+
+    ``freeze_profile_snapshot`` 对未知档位名会抛中文 400 并列出可选项，
+    因此这里不做任何「抓不到就用默认档」的兜底——那正是本项目红线禁止的
+    静默降级（作者以为在用云端高画质档，成片却是本地轻量档）。
+    """
+    if profile_id is None:
+        return None
+    return freeze_profile_snapshot(profile_id)
+
+
+def _apply_profile_delivery(config: dict, snapshot: dict | None) -> dict:
+    """把成套档位里的**成片交付规格**落到本次导出参数上（纯函数）。
+
+    为什么成片规格要跟档位走：``local_dev`` 是 720p/30fps、``cloud_hq`` 是
+    1080p/30fps，作者切档后如果成片分辨率还停在 ``.env`` 的旧值，
+    「切了档却看不出区别」本身就是一种静默降级。显式传入的宽高仍优先
+    （调用方已经解析进 ``config``），因此这里只在**没显式传**时用档位值。
+    """
+    if not snapshot:
+        return config
+    resolved = dict(config)
+    explicit_width = resolved.get("width_explicit")
+    explicit_height = resolved.get("height_explicit")
+    explicit_fps = resolved.get("fps_explicit")
+    if not explicit_width and snapshot.get("width"):
+        resolved["width"] = _even(int(snapshot["width"]))
+    if not explicit_height and snapshot.get("height"):
+        resolved["height"] = _even(int(snapshot["height"]))
+    if not explicit_fps and snapshot.get("fps"):
+        resolved["fps"] = int(snapshot["fps"])
+    for key in ("width_explicit", "height_explicit", "fps_explicit"):
+        resolved.pop(key, None)
+    return resolved
+
+
+def _even(value: int) -> int:
+    """偶数化：``yuv420p`` 要求宽高为偶数，奇数会让 x264 直接失败。"""
+    return value + value % 2
+
+
+def snapshot_name(snapshot: dict | None) -> str | None:
+    """Profile 快照里的档位名（未冻结档位时为 ``None``）。"""
+    if not snapshot:
+        return None
+    return str(snapshot.get("profile_name") or snapshot.get("name") or "") or None
+
+
 def create_job(
     db: Session,
     episode_id: str,
@@ -819,8 +994,16 @@ def create_job(
     bgm_asset_id: str | None = None,
     bgm_volume: float | None = None,
     prefer_video: bool = True,
+    profile_id: str | None = None,
+    fast_recompose: bool = False,
 ) -> dict:
-    """创建整集导出任务：体检 → 冻结快照 → 入库 → 交给 worker 异步合成。"""
+    """创建整集导出任务：体检 → 冻结快照 → 入库 → 交给 worker 异步合成。
+
+    ``profile_id``：本次导出使用的成套算力/模型档位（未知档位名在建任务前
+    就抛中文 400）。冻结进快照后，排队期间切档不会让成片规格漂移。
+    ``fast_recompose``：快速重合片模式——未变更镜头直接复用片段缓存
+    （见 :func:`_segment_cache_key`），只重渲染真正改动过的镜头。
+    """
     episode = db.get(Episode, episode_id)
     if not episode:
         raise HTTPException(status_code=404, detail="剧集不存在")
@@ -831,6 +1014,9 @@ def create_job(
             status_code=400,
             detail=f"字幕方式无效，可选值：{'、'.join(SUBTITLE_MODES)}",
         )
+
+    # 先冻结档位：未知档位名立刻中文 400，绝不写脏任务、绝不回退默认档。
+    profile_snapshot = _frozen_profile(profile_id)
 
     existing = _active_job(db, episode_id)
     if existing:
@@ -867,13 +1053,18 @@ def create_job(
     checked_height = int(height or settings.ffmpeg_height)
     checked_fps = int(fps or settings.ffmpeg_fps)
     # 偶数分辨率是 yuv420p 的硬要求，奇数会让 x264 直接失败。
-    checked_width += checked_width % 2
-    checked_height += checked_height % 2
+    checked_width = _even(checked_width)
+    checked_height = _even(checked_height)
 
     options = {
         "width": checked_width,
         "height": checked_height,
         "fps": checked_fps,
+        # 显式传参标记：只有「作者没指定」时才允许档位的交付规格覆盖，
+        # 否则就是悄悄改掉用户明确要求的画幅。
+        "width_explicit": width is not None,
+        "height_explicit": height is not None,
+        "fps_explicit": fps is not None,
         "crf": settings.ffmpeg_crf,
         "preset": settings.ffmpeg_preset,
         "audio_bitrate": settings.ffmpeg_audio_bitrate,
@@ -891,7 +1082,15 @@ def create_job(
         "fade_seconds": settings.ffmpeg_fade_seconds,
         "prefer_video": bool(prefer_video),
         "planned_duration": manifest["total_duration"],
+        # 快速重合片开关冻结进快照：worker 只认快照，不能回读全局配置。
+        "fast_recompose": bool(fast_recompose),
+        "profile_id": snapshot_name(profile_snapshot),
+        "profile_snapshot": profile_snapshot,
     }
+    options = _apply_profile_delivery(options, profile_snapshot)
+    checked_width = int(options["width"])
+    checked_height = int(options["height"])
+    checked_fps = int(options["fps"])
 
     job = GenerationJob(
         project_id=episode.project_id,
@@ -1018,6 +1217,12 @@ def _export_out(db: Session, export: EpisodeExport) -> dict:
         "subtitle_mode": export.subtitle_mode,
         "notes": export.notes,
         "config": config,
+        # 快速重合片的复用统计：既留在 ``config`` 里让每个版本自证，也在顶层
+        # 镜像一份。否则「字段确实存在，但藏在某个 JSON 子键里没人找得到」，
+        # 前端与契约测试都只能靠猜路径，等于记录了个隐性字段。
+        "fast_recompose": bool(config.get("fast_recompose")),
+        "reused_shot_count": int(config.get("reused_shot_count") or 0),
+        "rerendered_shot_count": int(config.get("rerendered_shot_count") or 0),
         "shot_manifest": manifest,
         "created_at": export.created_at,
         "file_url": f"{settings.api_prefix}/episode-exports/{export.id}/file",
@@ -1291,6 +1496,160 @@ def _segment_args(
     return args, video_label, audio_label
 
 
+# ------------------------------------------------------------ 片段缓存（快速重合片）
+
+
+def _cache_dir(episode_id: str) -> Path:
+    """该集片段缓存的目录键（相对 ``temp/`` 作用域）。
+
+    用相对 key 而不是绝对路径：对象存储后端的 ``path()`` 仍会给出可写位置，
+    但业务层不需要知道根在哪（禁止值拷贝 ``DATA_DIR`` 一类常量）。
+    """
+    return _temp_storage().path(SEGMENT_CACHE_DIR, str(episode_id))
+
+
+def _file_fingerprint(path: Path | None) -> str | None:
+    """素材内容的 SHA256（分块读，避免整段视频读进内存）。
+
+    为什么按**内容**而不是按路径/mtime：定稿图的路径在一次重做后可能复用
+    （同名覆盖），只看路径会命中过期缓存，把旧画面当成新素材复用；
+    内容指纹才能保证「片段内容 == 当前素材内容」。
+    """
+    if path is None:
+        return None
+    storage = _media_storage()
+    try:
+        if not storage.exists(path):
+            return None
+        digest = hashlib.sha256()
+        with storage.resolve(path).open("rb") as handle:
+            for chunk in iter(lambda: handle.read(1 << 20), b""):
+                digest.update(chunk)
+        return digest.hexdigest()
+    except OSError:  # pragma: no cover - 读取失败按「无指纹」处理（必然重渲染）
+        return None
+
+
+def _segment_cache_key(spec: dict, config: dict, *, index: int, last: bool) -> str:
+    """片段缓存键（**纯函数**）：同内容 + 同参数 → 同键，任何一项变化都会换键。
+
+    参与的维度（少任何一项都会导致「复用错画面」）：
+        * 素材内容指纹（图片/视频）+ 配音内容指纹；
+        * 片段时长、素材类型；
+        * 影响画面的全部编码与合成参数（分辨率/帧率/CRF/preset/音频码率）；
+        * 影响音轨的 BGM（内容指纹 + 音量）与字幕（文本 + 是否烧录）；
+        * 首尾淡入淡出：``index`` / ``last`` 决定 fade in/out，必须进键。
+    绝不把 ``shot_id`` 放进键：同一镜头两次重做但素材没变时应当命中缓存。
+    """
+    media = _media_storage()
+    source = media.resolve(spec["rel_path"])
+    voice_path = (
+        media.resolve(spec["voice_rel_path"]) if spec.get("voice_rel_path") else None
+    )
+    bgm_path = (
+        media.resolve(str(config["bgm_rel_path"])) if config.get("bgm_rel_path") else None
+    )
+    payload = {
+        "v": 1,  # 键格式版本：算法升级时整体失效，避免复用旧口径的片段
+        "source_kind": spec.get("source_kind"),
+        "source_sha256": _file_fingerprint(source),
+        "segment_duration": round(float(spec["segment_duration"]), 3),
+        "voice_sha256": _file_fingerprint(voice_path),
+        "width": int(config["width"]),
+        "height": int(config["height"]),
+        "fps": int(config["fps"]),
+        "crf": str(config["crf"]),
+        "preset": str(config["preset"]),
+        "audio_bitrate": str(config["audio_bitrate"]),
+        "bgm_sha256": _file_fingerprint(bgm_path),
+        "bgm_volume": round(float(config.get("bgm_volume") or 0.18), 4),
+        "fade_seconds": round(float(config.get("fade_seconds") or 0.0), 3),
+        "fade_in": index == 0,
+        "fade_out": bool(last),
+        "subtitle": spec.get("subtitle") or "",
+        "subtitle_mode": str(config.get("subtitle_mode") or "burned"),
+        "burned": bool(config.get("subtitle_mode") == "burned"),
+    }
+    digest = hashlib.sha256(
+        json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    ).hexdigest()
+    return digest[:32]
+
+
+def _cache_path(episode_id: str, key: str) -> Path:
+    """缓存片段的目标路径（``temp/export_cache/<episode_id>/<key>.mp4``）。"""
+    return _temp_storage().path(SEGMENT_CACHE_DIR, str(episode_id), f"{key}.mp4")
+
+
+def _cached_segment(episode_id: str, key: str, expected: float) -> Path | None:
+    """命中即可复用：文件存在、可探测、时长与预期片段时长一致。
+
+    用 ``ff.probe_duration`` 校验而不是「文件存在就算命中」：被外部截断或
+    写坏的片段会静默产出黑屏/变短的成片，那是比不复用严重得多的故障。
+    """
+    path = _cache_path(episode_id, key)
+    storage = _temp_storage()
+    if not storage.exists(path):
+        return None
+    measured = ff.probe_duration(path)
+    if measured is None or measured < CACHE_MIN_DURATION:
+        return None
+    if abs(measured - float(expected)) > 0.25:
+        return None
+    return path
+
+
+def _cached_copy(episode_id: str, key: str, expected: float, workdir: Path,
+                 index: int) -> Path | None:
+    """把命中的缓存片段**复制**进本次任务工作目录并返回。
+
+    为什么复制而不是直接 concat 缓存文件：缓存是跨任务的共享产物，
+    若直接把它交给 ffmpeg，任何一次异常（例如失败后被清理）都会污染缓存；
+    复制一份后，缓存与任务生命周期彻底解耦，且 ``run_job`` 的清理逻辑
+    只需要处理自己的工作目录。
+    """
+    cached = _cached_segment(episode_id, key, expected)
+    if cached is None:
+        return None
+    target = workdir / f"seg_{index:03d}.mp4"
+    try:
+        shutil.copyfile(_temp_storage().resolve(cached), target)
+    except OSError:  # pragma: no cover - 复制失败就当没命中，重渲染即可
+        return None
+    return target if _temp_storage().exists(target) else None
+
+
+def _store_segment(episode_id: str, key: str, segment: Path) -> None:
+    """把刚渲染好的片段写入缓存（写缓冲 + 原子改名，避免读到半个文件）。
+
+    缓存失败绝不阻断导出：缓存只是加速手段，丢缓存最多让下次重合片慢一点，
+    但**绝不**可以让出片失败，因此这里静默容错并保留已渲染片段。
+    """
+    storage = _temp_storage()
+    target = _cache_path(episode_id, key)
+    staging = target.parent / f".{target.name}.{uuid.uuid4().hex[:8]}.part"
+    try:
+        storage.ensure_dir(target.parent)
+        shutil.copyfile(storage.resolve(segment), staging)
+        storage.move(staging, target)
+    except (OSError, shutil.Error):  # pragma: no cover - 缓存失败不影响出片
+        # 清掉可能残留的半成品，避免下次被误判为「命中但损坏」。
+        try:
+            storage.delete(staging)
+        except OSError:
+            pass
+
+
+def clear_segment_cache(episode_id: str) -> bool:
+    """清空该集片段缓存，返回是否删除了目录（供运维/排障使用）。"""
+    directory = _cache_dir(episode_id)
+    storage = _temp_storage()
+    if not storage.is_dir(directory):
+        return False
+    storage.delete(directory)
+    return True
+
+
 def _segment_weights(specs: list[dict]) -> list[float]:
     """整集进度权重 = 每镜**真实片段时长（秒）**；单一真值来源，避免口径漂移。"""
     return [max(0.0, float(item["segment_duration"])) for item in specs]
@@ -1461,13 +1820,18 @@ def _next_version(db: Session, episode_id: str, target_dir: Path) -> int:
 def _save_export(
     db: Session, job: GenerationJob, config: dict, manifest: list[dict],
     video: Path, srt: Path | None, info: ff.MediaInfo, notes: list[str],
-    subtitle_mode: str,
+    subtitle_mode: str, stats: dict | None = None,
 ) -> EpisodeExport:
     """把成片搬进 ``deliverables/`` 并写入 ``EpisodeExport``（版本只增不改）。
 
     版本号由唯一索引兜底：并发导出发生冲突时回滚、换下一个版本号重试，
     绝不覆盖已有成片目录。
+
+    ``stats`` 是「本次合成事实」（复用/重渲染镜头数等）：写进冻结的
+    ``config_json``，让每个版本都能自证「哪些镜头是复用缓存、哪些重渲染了」。
     """
+    if stats:
+        config = {**config, **stats}
     storage = _deliverables_storage()
     episode_key = str(job.episode_id)
     episode_dir = storage.path(episode_key)
@@ -1612,19 +1976,43 @@ def run_job(job_id: str) -> None:
 
         segments: list[Path] = []
         manifest: list[dict] = []
+        #: 快速重合片统计：未变更镜头复用缓存片段，只有真正变了的镜头才重新渲染。
+        #: 这两个数字会写进 ``EpisodeExport.config_json`` 与成片 notes，
+        #: 让「这次为什么这么快」有客观依据，而不是一句模糊的「已优化」。
+        reused_shot_count = 0
+        rerendered_shot_count = 0
+        fast_recompose = bool(config.get("fast_recompose"))
         for index, spec in enumerate(specs):
             if _is_cancelled(db, job_id):
                 raise ff.FFmpegCancelled("用户已停止整集合成")
-            segment = _render_segment(
-                db, job, spec, config, workdir, index,
-                font=font, burned=burned, last=(index == len(specs) - 1),
-            )
+            last = index == len(specs) - 1
+            cache_key = _segment_cache_key(spec, config, index=index, last=last)
+            segment = None
+            if fast_recompose:
+                segment = _cached_copy(
+                    str(job.episode_id), cache_key,
+                    float(spec["segment_duration"]), workdir, index,
+                )
+            from_cache = segment is not None
+            if segment is None:
+                segment = _render_segment(
+                    db, job, spec, config, workdir, index,
+                    font=font, burned=burned, last=last,
+                )
+                # 渲染成功立刻回填缓存：下一次重合片（哪怕本次失败）也能命中。
+                _store_segment(str(job.episode_id), cache_key, segment)
+            if from_cache:
+                reused_shot_count += 1
+            else:
+                rerendered_shot_count += 1
             segments.append(segment)
             manifest.append(
                 {
                     **spec,
                     "rendered_segment": segment.name,
                     "material_used": spec["source_kind"],
+                    "cache_key": cache_key,
+                    "reused_from_cache": from_cache,
                 }
             )
             # 与渲染期进度共用同一权重口径（镜头时长），避免「镜头间跳变/停滞」。
@@ -1632,7 +2020,11 @@ def run_job(job_id: str) -> None:
             _update_progress(
                 db, job_id,
                 _segment_progress(weights, index, 100.0),
-                f"已完成第 {index + 1}/{len(specs)} 个镜头",
+                (
+                    f"已复用第 {index + 1}/{len(specs)} 个镜头缓存片段"
+                    if from_cache
+                    else f"已完成第 {index + 1}/{len(specs)} 个镜头"
+                ),
             )
 
         _update_progress(db, job_id, (1.0 - CONCAT_WEIGHT) * 100.0, "正在拼接整集成片")
@@ -1662,8 +2054,19 @@ def run_job(job_id: str) -> None:
                 "请检查素材是否损坏后重新导出"
             )
 
+        stats = {
+            "fast_recompose": fast_recompose,
+            "reused_shot_count": reused_shot_count,
+            "rerendered_shot_count": rerendered_shot_count,
+        }
+        if fast_recompose:
+            notes.append(
+                f"快速重合片：{reused_shot_count} 个未变更镜头直接复用缓存片段，"
+                f"仅重渲染 {rerendered_shot_count} 个变更镜头"
+            )
         export = _save_export(
-            db, job, config, manifest, video, srt_path, info, notes, subtitle_mode
+            db, job, config, manifest, video, srt_path, info, notes,
+            subtitle_mode, stats=stats,
         )
 
         db.expire_all()
@@ -1676,7 +2079,12 @@ def run_job(job_id: str) -> None:
         job.status = "completed"
         job.progress = 100
         job.progress_message = (
-            f"整集导出完成（v{export.version}，{info.duration:.1f} 秒）"
+            f"整集导出完成（v{export.version}，{info.duration:.1f} 秒"
+            + (
+                f"，复用 {reused_shot_count} 镜 / 重渲染 {rerendered_shot_count} 镜"
+                if fast_recompose else ""
+            )
+            + "）"
         )
         job.completed_at = datetime.now(timezone.utc)
         db.commit()
@@ -1703,18 +2111,737 @@ def run_job(job_id: str) -> None:
         db.close()
 
 
+# ------------------------------------------------- 时间轴与单镜局部重做（T5）
+
+#: 单镜可重做的动作 -> 中文名（前端按钮文案与错误提示共用同一套口径）。
+REWORK_ACTIONS: dict[str, str] = {
+    "image": "重新生成定稿图",
+    "video": "重新生成分镜视频",
+    "voice": "重新配音",
+    "duration": "改镜头时长",
+}
+
+#: 参与「是否变更」判定的字段：**渲染相关**的最小集合。
+#:
+#: 刻意不比较 URL / 缓存键 / 降级标签：那些是派生字段，材质没变时它们会随
+#: 实现细节变化（例如缓存键升级），把「没改动」误报成「已改动」会让
+#: 快速重合片命中率掉到 0，用户却看不出原因。这组键在历史导出快照里也存在，
+#: 因此老版本成片同样能正确比对（向后兼容）。
+_CHANGE_KEYS = (
+    "asset_id",
+    "shot_video_id",
+    "voice_id",
+    "voice_version",
+    "segment_duration",
+    "subtitle",
+)
+
+
+def _shot_fingerprint(spec: dict | None) -> dict:
+    """渲染指纹（纯函数）：只取会影响成片画面的字段。"""
+    if not spec:
+        return {}
+    return {key: spec.get(key) for key in _CHANGE_KEYS}
+
+
+def _missing_material_reason(missing: list[dict]) -> str:
+    """把缺素材清单折成一句**可操作**的中文原因（供快速重合片入口显示）。
+
+    没有这句原因，前端只能显示一个禁用按钮，作者无从知道「到底哪一镜缺什么」。
+    """
+    if not missing:
+        return ""
+    detail = "；".join(
+        f"镜头 {item.get('shot_index')} {item.get('reason')}" for item in missing
+    )
+    return (
+        f"还有 {len(missing)} 个镜头缺少画面素材，无法快速重合片：{detail}。"
+        "请先为这些镜头选定定稿图或生成分镜视频"
+    )
+
+
+def _latest_export(db: Session, episode_id: str) -> EpisodeExport | None:
+    return (
+        db.query(EpisodeExport)
+        .filter(EpisodeExport.episode_id == episode_id)
+        .order_by(EpisodeExport.version.desc(), EpisodeExport.created_at.desc())
+        .first()
+    )
+
+
+def _active_shot_jobs(db: Session, shot_ids: list[str]) -> dict[str, GenerationJob]:
+    """每个镜头当前进行中的生成任务（图片 / 视频 / 配音各自一个）→ 供 blockers 使用。"""
+    if not shot_ids:
+        return {}
+    jobs = (
+        db.query(GenerationJob)
+        .filter(
+            GenerationJob.target_type.in_(["shot", "video", "voice"]),
+            GenerationJob.target_id.in_(shot_ids),
+            GenerationJob.status.in_(["pending", "running"]),
+        )
+        .order_by(GenerationJob.created_at.desc())
+        .all()
+    )
+    return {job.target_id: job for job in jobs}
+
+
+def _shot_active_job(db: Session, shot_id: str) -> GenerationJob | None:
+    """该镜头**任意类型**（图片 / 视频 / 配音）的进行中任务。
+
+    与 :func:`_active_shot_jobs` 的区别只在调用方：这里给「单镜重做」入口做硬拦截，
+    因此必须跨类型统一判定，不能依赖各子服务只判自己那一种类型。
+    """
+    return (
+        db.query(GenerationJob)
+        .filter(
+            GenerationJob.target_type.in_(["shot", "video", "voice"]),
+            GenerationJob.target_id == shot_id,
+            GenerationJob.status.in_(["pending", "running"]),
+        )
+        .order_by(GenerationJob.created_at.desc())
+        .first()
+    )
+
+
+def _blockers(db: Session, shot: Shot, *, export_running: bool,
+              active_job: GenerationJob | None,
+              has_image: bool, has_video: bool, has_dialogue: bool) -> list[dict]:
+    """逐动作的前置条件（纯计算，不写库）。
+
+    为什么必须逐动作给出原因而不只给一个 ``ready``：前端的四个按钮各自
+    需要解释「为什么我现在点不了」，只回一个总开关会逼前端去重复业务规则，
+    最终演变成「点了没反应的死按钮」。
+    """
+    blockers: list[dict] = []
+
+    def add(action: str, ready: bool, reason: str | None, *, url: str | None = None) -> None:
+        blockers.append(
+            {
+                "action": action,
+                "label": REWORK_ACTIONS[action],
+                "ready": bool(ready),
+                "reason": None if ready else reason,
+                "url": url,
+            }
+        )
+
+    busy_reason = (
+        f"该镜头已有进行中的{_job_kind_label(active_job)}任务（{active_job.progress}%），"
+        "请等它完成或先停止"
+        if active_job is not None else None
+    )
+    export_reason = "该集正在整集导出，请等导出完成或先停止后再重做单个镜头" if export_running else None
+
+    #: 四个动作的统一入口：无论当前能不能点，``url`` 都指向同一个受保护的重做接口。
+    #: 旧实现把 image/video 指到 ``/generate`` 与 ``/generate-video``，那两个端点
+    #: **没有**「整集导出运行中」的保护，前端按 blockers.url 调用就能绕过 409，
+    #: 与 ``rework_shot`` 的规则自相矛盾。统一到 /rework 后，前端不需要为每个动作
+    #: 记住不同端点，也不可能绕过导出保护。
+    rework_url = f"{settings.api_prefix}/shots/{shot.id}/rework"
+
+    # 重新生成定稿图：只要有镜头记录就能出图，但没有定稿图时不能直接生视频。
+    add(
+        "image", not export_running and active_job is None,
+        export_reason or busy_reason,
+        url=rework_url,
+    )
+    # 重新生成视频：硬前置是「已有定稿图」（模型是图生视频）。
+    if not has_image:
+        video_reason = f"镜头 {shot.shot_index} 还没有定稿图片，视频是图生视频，请先选图"
+    else:
+        video_reason = export_reason or busy_reason
+    add(
+        "video", has_image and not export_running and active_job is None,
+        video_reason,
+        url=rework_url,
+    )
+    # 重新配音：硬前置是「镜头有台词」。
+    if not has_dialogue:
+        voice_reason = f"镜头 {shot.shot_index} 没有台词，无需也无法配音"
+    else:
+        voice_reason = export_reason or busy_reason
+    add(
+        "voice", has_dialogue and not export_running and active_job is None,
+        voice_reason,
+        url=rework_url,
+    )
+    # 改时长：纯整数编辑，不依赖素材，但导出运行中改会让成片与剧本不一致。
+    # 该镜有进行中任务时同样要拦：改时长会让正在按旧时长渲染的任务产出不一致的产物。
+    add(
+        "duration", not export_running and active_job is None,
+        export_reason or busy_reason,
+        url=rework_url,
+    )
+    return blockers
+
+
+_JOB_KIND_LABELS = {
+    "shot": "图片生成",
+    "video": "视频生成",
+    "voice": "配音",
+    "export": "整集导出",
+}
+
+
+def _job_kind_label(job: GenerationJob | None) -> str:
+    if job is None:
+        return "生成"
+    return _JOB_KIND_LABELS.get(str(job.target_type or ""), "生成")
+
+
+def get_episode_timeline(
+    db: Session, episode_id: str, *, prefer_video: bool = True
+) -> dict:
+    """整集时间轴：逐镜起止时间、预览地址、显式降级、相对最新成片的改动与阻塞项。
+
+    **纯读**接口（不建任务、不写库、不生成文件），供「时间轴 / 单镜重做」
+    面板渲染。三条关键语义：
+
+    * ``start_time`` / ``end_time`` 与字幕、拼接共用同一套累计口径
+      （``build_manifest`` 的 ``segment_duration`` 逐镜累加），因此时间轴
+      点击跳转与成片实际画面对得上；
+    * ``changed_since_export`` 相对**最新导出版本**比对，指纹只取渲染相关字段
+      （见 ``_CHANGE_KEYS``），``None`` 表示还没有任何导出版本可比对；
+    * ``blockers`` 逐动作给出「能不能点 / 为什么不能点」，不让前端出现死按钮。
+    """
+    episode = db.get(Episode, episode_id)
+    if not episode:
+        raise HTTPException(status_code=404, detail="剧集不存在")
+
+    manifest = build_manifest(db, episode, prefer_video=prefer_video)
+    by_id = {item["shot_id"]: item for item in manifest["shots"]}
+    missing_by_id = {item["shot_id"]: item for item in manifest["missing"]}
+
+    export = _latest_export(db, episode_id)
+    frozen: dict[str, dict] = {}
+    export_config: dict = {}
+    if export is not None:
+        try:
+            frozen_shots = json.loads(export.shot_manifest_json or "[]")
+        except json.JSONDecodeError:
+            frozen_shots = []
+        frozen = {
+            str(item.get("shot_id")): item
+            for item in frozen_shots
+            if isinstance(item, dict) and item.get("shot_id")
+        }
+        try:
+            export_config = json.loads(export.config_json or "{}")
+        except json.JSONDecodeError:
+            export_config = {}
+
+    active_export = _active_job(db, episode_id)
+    export_running = active_export is not None
+
+    shots = (
+        db.query(Shot)
+        .filter(Shot.episode_id == episode_id)
+        .order_by(Shot.shot_index, Shot.id)
+        .all()
+    )
+    active_jobs = _active_shot_jobs(db, [shot.id for shot in shots])
+
+    timeline: list[dict] = []
+    for shot in shots:
+        spec = by_id.get(shot.id)
+        missing = missing_by_id.get(shot.id)
+        active_job = active_jobs.get(shot.id)
+        has_dialogue = bool((shot.dialogue or "").strip())
+        # 直接读 ``build_manifest`` 解析出的**素材是否存在**标记，不再从
+        # ``source_kind`` 反推：既有定稿图又有视频的镜头本次会用视频渲染，
+        # 但「有没有定稿图」与「用哪个渲染」是两件事，混为一谈会让
+        # 「重做分镜视频」被误锁（虚假提示「请先选图」）。
+        has_image = bool(spec.get("has_image")) if spec else False
+        has_video = bool(spec.get("has_video")) if spec else False
+        old = frozen.get(shot.id) if export is not None else None
+
+        if export is None:
+            changed = None
+            changed_fields: list[str] = []
+        else:
+            new_fp = _shot_fingerprint(spec)
+            old_fp = _shot_fingerprint(old)
+            changed_fields = sorted(
+                key for key in _CHANGE_KEYS if new_fp.get(key) != old_fp.get(key)
+            )
+            changed = bool(changed_fields)
+
+        entry = {
+            "shot_id": shot.id,
+            "shot_index": shot.shot_index,
+            "scene": shot.scene,
+            "camera": shot.camera,
+            "action": shot.action,
+            "dialogue": shot.dialogue,
+            "subtitle": spec.get("subtitle") if spec else _speaker_line(shot.dialogue),
+            "duration": int(shot.duration or 0),
+            "segment_duration": spec.get("segment_duration") if spec else None,
+            "start_time": spec.get("start_time") if spec else None,
+            "end_time": spec.get("end_time") if spec else None,
+            "source_kind": spec.get("source_kind") if spec else None,
+            "material_missing": spec is None,
+            "missing_reason": missing["reason"] if missing else None,
+            # 素材**是否存在**（与「本次用哪个渲染」解耦）：素材整体缺失时两项都为
+            # False，前端据此如实禁用动作，而不是从 source_kind 反推。
+            "has_image": has_image,
+            "has_video": has_video,
+            "image_url": spec.get("image_url") if spec else None,
+            "video_url": spec.get("video_url") if spec else None,
+            "voice_url": spec.get("voice_url") if spec else None,
+            "image_asset_id": spec.get("image_asset_id") if spec else None,
+            "video_asset_id": spec.get("video_asset_id") if spec else None,
+            "voice_asset_id": spec.get("voice_asset_id") if spec else None,
+            "voice_version": spec.get("voice_version") if spec else None,
+            # 素材整体缺失时 ``spec`` 为 None：降级清单留空，缺失原因由
+            # ``material_missing`` / ``missing_reason`` 单独表达，绝不混为一谈。
+            "degradations": list(spec.get("degradations") or []) if spec else [],
+            "degradation_labels": list(spec.get("degradation_labels") or []) if spec else [],
+            "changed_since_export": changed,
+            "changed_fields": changed_fields,
+            "exported_asset_id": old.get("asset_id") if old else None,
+            "exported_version": export.version if export else None,
+            "active_job": _shot_job_out(active_job) if active_job else None,
+            "blockers": _blockers(
+                db, shot,
+                export_running=export_running,
+                active_job=active_job,
+                has_image=has_image,
+                has_video=has_video,
+                has_dialogue=has_dialogue,
+            ),
+        }
+        timeline.append(entry)
+
+    changed_shots = [
+        item for item in timeline
+        if item["changed_since_export"] is True
+    ]
+    reason_counts = {
+        action: sum(
+            1 for item in timeline
+            for blocker in item["blockers"]
+            if blocker["action"] == action and not blocker["ready"]
+        )
+        for action in REWORK_ACTIONS
+    }
+    return {
+        "episode_id": episode.id,
+        "episode_title": episode.title,
+        "prefer_video": bool(prefer_video),
+        "total_duration": manifest["total_duration"],
+        "shot_count": len(timeline),
+        "shots": timeline,
+        "missing": manifest["missing"],
+        "notes": manifest["notes"],
+        "degradations": manifest["degradations"],
+        "degradation_labels": manifest["degradation_labels"],
+        "exported_version": export.version if export else None,
+        "exported_export_id": export.id if export else None,
+        "exported_file_url": (
+            f"{settings.api_prefix}/episode-exports/{export.id}/file"
+            if export else None
+        ),
+        "changed_shot_count": len(changed_shots),
+        # 整集只有这几镜真正变了 → 快速重合片只需重渲染它们
+        "changed_shot_ids": [item["shot_id"] for item in changed_shots],
+        "active_export_job": _export_job_out(db, active_export) if active_export else None,
+        "blocked_action_counts": reason_counts,
+        # 快速重合片入口：必须在**真的能导出**时才置为可用。
+        # 缺素材（``manifest["missing"]`` 非空）时即使已有成片也不能重合片：
+        # 该镜根本没有画面可渲染，硬跑只会让任务排队后失败，属于「假可用」。
+        "fast_recompose": {
+            "available": (
+                export is not None and not export_running and not manifest["missing"]
+            ),
+            "url": f"{settings.api_prefix}/episodes/{episode.id}/fast-recompose",
+            "expected_reused_count": len(timeline) - len(changed_shots) if export else 0,
+            "expected_rerendered_count": len(changed_shots) if export else len(timeline),
+            "reason": (
+                "该集正在整集导出，请等导出完成或先停止"
+                if export_running
+                else (
+                    _missing_material_reason(manifest["missing"])
+                    if manifest["missing"]
+                    else (None if export else "还没有任何导出版本，请先完整导出一次")
+                )
+            ),
+        },
+        "export_config": {
+            key: export_config.get(key)
+            for key in ("width", "height", "fps", "subtitle_mode", "bgm_asset_id",
+                        "prefer_video", "profile_id")
+        } if export_config else {},
+    }
+
+
+def _shot_job_out(job: GenerationJob) -> dict:
+    """单镜任务的最小可见字段（前端据此显示进度 / 停止按钮）。"""
+    return {
+        "id": job.id,
+        "target_type": job.target_type,
+        "status": job.status,
+        "progress": max(0, min(100, job.progress or 0)),
+        "progress_message": job.progress_message,
+        "kind_label": _job_kind_label(job),
+        "error_message": job.error_message,
+    }
+
+
+def fast_recompose(
+    db: Session,
+    episode_id: str,
+    *,
+    subtitle_mode: str | None = None,
+    bgm_asset_id: str | None = None,
+    bgm_volume: float | None = None,
+    prefer_video: bool | None = None,
+    profile_id: str | None = None,
+    width: int | None = None,
+    height: int | None = None,
+    fps: int | None = None,
+) -> dict:
+    """快速重合片：沿用最新成片的参数，只重渲染变更过的镜头，新增 vN+1 版本。
+
+    参数默认值来自**最新一次导出的冻结快照**（分辨率/帧率/字幕方式/BGM/
+    prefer_video/档位），而不是当前全局配置——否则「只改一个镜头的配音」
+    会让整集画幅、BGM 全部变掉，用户无法接受这种隐式变化。
+    """
+    episode = db.get(Episode, episode_id)
+    if not episode:
+        raise HTTPException(status_code=404, detail="剧集不存在")
+    latest = _latest_export(db, episode_id)
+    if latest is None:
+        raise HTTPException(
+            status_code=409,
+            detail="该集还没有任何导出版本，无法快速重合片；请先完整导出一次",
+        )
+    try:
+        frozen_config = json.loads(latest.config_json or "{}")
+    except json.JSONDecodeError:
+        frozen_config = {}
+    if not isinstance(frozen_config, dict):
+        frozen_config = {}
+
+    created = create_job(
+        db,
+        episode_id,
+        width=width if width is not None else frozen_config.get("width"),
+        height=height if height is not None else frozen_config.get("height"),
+        fps=fps if fps is not None else frozen_config.get("fps"),
+        subtitle_mode=(
+            subtitle_mode
+            or str(frozen_config.get("subtitle_mode") or "burned")
+        ),
+        bgm_asset_id=(
+            bgm_asset_id if bgm_asset_id is not None
+            else frozen_config.get("bgm_asset_id")
+        ),
+        bgm_volume=(
+            bgm_volume if bgm_volume is not None else frozen_config.get("bgm_volume")
+        ),
+        prefer_video=(
+            bool(prefer_video) if prefer_video is not None
+            else bool(frozen_config.get("prefer_video", True))
+        ),
+        profile_id=profile_id or frozen_config.get("profile_id"),
+        fast_recompose=True,
+    )
+    return {
+        **created,
+        "base_version": latest.version,
+        # 新版本号只在完成后才确定，这里不下结论（绝不预告一个可能失败的版本号）。
+        "base_export_id": latest.id,
+        "fast_recompose": True,
+        "notice": (
+            f"快速重合片：基于 v{latest.version} 的参数与片段缓存，"
+            "只重渲染有变更的镜头；完成后新增一个版本，旧版本原样保留"
+        ),
+    }
+
+
+def rework_shot(
+    db: Session,
+    shot_id: str,
+    action: str,
+    *,
+    prompt: str | None = None,
+    negative_prompt: str | None = None,
+    seed: int | None = None,
+    steps: int | None = None,
+    width: int | None = None,
+    height: int | None = None,
+    fps: int | None = None,
+    duration: int | None = None,
+    motion_prompt: str | None = None,
+    text: str | None = None,
+    voice: str | None = None,
+    profile_id: str | None = None,
+) -> dict:
+    """单镜定向重做：``image`` / ``video`` / ``voice`` / ``duration`` 四选一。
+
+    前置条件不满足时**直接中文 4xx**，绝不静默跳过或降级：
+        * 整集导出进行中 → 409（此时重做会让成片与素材不一致）；
+        * 该镜头已有同类进行中任务 → 409；
+        * ``video`` 无定稿图 → 409（视频是图生视频，没有首帧就没有输入）；
+        * ``voice`` 无台词 → 400（没有可朗读的文本）；
+        * ``duration`` 参数非法 → 400。
+
+    只调用现有服务的建任务入口，不直接写图片/视频/配音表：
+    版本与文件落盘由各自服务负责（只增不改），本函数只负责编排与前置校验。
+    """
+    from app.services import image_generation_service as image_service
+    from app.services import video_generation_service as video_service
+    from app.services import voice_generation_service as voice_service
+
+    shot = db.get(Shot, shot_id)
+    if not shot:
+        raise HTTPException(status_code=404, detail="分镜不存在")
+
+    key = str(action or "").strip().lower()
+    if key not in REWORK_ACTIONS:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"不支持的重做动作：{action or '（空）'}。可选："
+                + "、".join(f"{name}（{label}）" for name, label in REWORK_ACTIONS.items())
+            ),
+        )
+
+    active_export = _active_job(db, shot.episode_id) if shot.episode_id else None
+    if active_export is not None:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "该集正在整集导出（"
+                f"{active_export.progress}%：{active_export.progress_message or '排队中'}），"
+                "此时重做单个镜头会让成片与素材不一致；请等导出完成或先停止后再重做"
+            ),
+        )
+
+    # 该镜头**任何类型**的进行中任务都要拦：不仅同类型。
+    # 旧实现只在被调用的服务内部各自判同类型（生图判 target_type="shot"、
+    # 生视频判 "video"、配音判 "voice"），于是「正在重生成定稿图时调
+    # rework action=video/voice」会被放行，与时间轴 blockers 的结论自相矛盾，
+    # 还会出现「视频基于一张即将被替换的定稿图渲染」的错乱产物。
+    running_job = _shot_active_job(db, shot.id)
+    if running_job is not None:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"镜头 {shot.shot_index} 已有进行中的"
+                f"{_job_kind_label(running_job)}任务"
+                f"（{max(0, min(100, running_job.progress or 0))}%："
+                f"{running_job.progress_message or '排队中'}），"
+                "同一镜头同时只允许一个生成任务；请等它完成或先停止后再重做"
+            ),
+        )
+
+    image = _selected_image(db, shot.id)
+    video, video_path = _latest_video(db, shot.id)
+    has_dialogue = bool((shot.dialogue or "").strip())
+
+    if key == "voice" and not has_dialogue and not (text or "").strip():
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"镜头 {shot.shot_index} 没有台词，无法配音；"
+                "请先在剧本里补上台词，或显式指定要朗读的文本"
+            ),
+        )
+    if key == "video" and image is None:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"镜头 {shot.shot_index} 还没有定稿图片，视频是由定稿图生成的，"
+                "请先在图像生成与审核阶段选定一张定稿图再重做视频"
+            ),
+        )
+
+    if key == "duration":
+        if duration is None:
+            raise HTTPException(
+                status_code=400,
+                detail="重做镜头时长必须提供整数秒数 duration（例如 4）",
+            )
+        value = int(duration)
+        if value < 1 or value > 600:
+            raise HTTPException(
+                status_code=400,
+                detail=f"镜头时长必须在 1–600 秒之间，收到 {value} 秒",
+            )
+        previous = int(shot.duration or 0)
+        shot.duration = value
+        # 时长变了：已生成的视频是按旧时长渲染的，必须标记「下游需复核」，
+        # 而不是让作者以为老视频还与新时长匹配。
+        marked_outdated = False
+        if video is not None or image is not None:
+            shot.production_outdated = True
+            marked_outdated = True
+        db.commit()
+        db.refresh(shot)
+        notices = [
+            f"镜头 {shot.shot_index} 时长已从 {previous} 秒改为 {value} 秒",
+        ]
+        measured = _selected_voice(db, shot.id)[0]
+        if measured is not None and measured.duration:
+            needed = float(measured.duration) + VOICE_TAIL_PADDING
+            if needed > value:
+                notices.append(
+                    f"该镜配音实测 {float(measured.duration):.1f} 秒，导出时会自动把这一镜"
+                    f"拉长到 {round(needed, 3):.1f} 秒以避免截断台词"
+                    "（不会截断人声，但成片节奏会比你设定的更长）"
+                )
+        if marked_outdated:
+            notices.append(
+                "该镜头已有图片/视频产物，已标记为「下游需复核」；"
+                "如需与新时长一致，请重做分镜视频后再快速重合片"
+            )
+        return {
+            "shot_id": shot.id,
+            "shot_index": shot.shot_index,
+            "action": key,
+            "action_label": REWORK_ACTIONS[key],
+            "applied": True,
+            "previous_duration": previous,
+            "duration": int(shot.duration),
+            "job": None,
+            "notice": "；".join(notices),
+            "shot": _shot_summary(db, shot),
+        }
+
+    #: 视频重做时实际采用的生成规格来源（档位 / 本地默认），随回执返回，
+    #: 让「为什么这次是 1280x720 20 步」有据可查，而不是靠猜。
+    video_defaults: dict | None = None
+
+    if key == "image":
+        job = image_service.regenerate_shot(
+            db, shot.id,
+            prompt=prompt,
+            negative_prompt=negative_prompt,
+            seed=seed,
+            steps=steps,
+            width=int(width or image_service.DEFAULT_WIDTH),
+            height=int(height or image_service.DEFAULT_HEIGHT),
+            profile_id=profile_id,
+        )
+    elif key == "video":
+        # 生成规格缺省值必须**跟着档位走**：旧实现把 512/288/8/8 写死，
+        # 指定 profile_id="cloud_hq"（生成规格 1280x720 / 24fps / 20 步）却不手填
+        # 参数时，会拿本地档的规格去覆盖云端档，轻则成片糊，重则直接撞上
+        # video_parameter_issues 的参数越界 400（32 步 vs 上限 40 之类）。
+        video_defaults = _video_generation_defaults(profile_id)
+        job = video_service.create_job(
+            db, shot.id,
+            motion_prompt or video_service.DEFAULT_MOTION_PROMPT,
+            negative_prompt or video_service.DEFAULT_NEGATIVE_PROMPT,
+            seed,
+            int(width if width is not None else video_defaults["width"]),
+            int(height if height is not None else video_defaults["height"]),
+            None,
+            int(fps if fps is not None else video_defaults["fps"]),
+            int(steps if steps is not None else video_defaults["steps"]),
+            profile_id,
+        )
+    else:  # voice
+        job = voice_service.create_job(db, shot.id, text=text, voice=voice)
+
+    notice = (
+        f"已为镜头 {shot.shot_index} 创建{REWORK_ACTIONS[key]}任务；"
+        "完成后可点「快速重合片」只重渲染这一镜并生成新版本，旧成片保留"
+    )
+    if video_defaults is not None:
+        notice += (
+            f"。本次生成规格：{video_defaults['width']}x{video_defaults['height']}"
+            f" / {video_defaults['fps']}fps / {video_defaults['steps']} 步"
+            f"（来源：{video_defaults['source_label']}）"
+        )
+    return {
+        "shot_id": shot.id,
+        "shot_index": shot.shot_index,
+        "action": key,
+        "action_label": REWORK_ACTIONS[key],
+        "applied": True,
+        "job": job,
+        "video_defaults": video_defaults,
+        "notice": notice,
+        "shot": _shot_summary(db, shot),
+    }
+
+
+def _video_generation_defaults(profile_id: str | None = None) -> dict:
+    """视频重做的**生成规格**缺省值（纯函数）：跟着成套档位走，不再写死本地档。
+
+    为什么必须由档位决定：``video_size`` / ``video_fps`` / ``video_steps`` 是每个
+    Profile 逐条登记并校验过的（``cloud_hq`` 是 1280x720 / 24fps / 20 步，
+    ``local_dev`` 是 512x288 / 8fps / 8 步）。把缺省值硬编码成 512x288/8/8，
+    就会出现「指定云端档却没手填参数 → 实际按本地档规格生成」的静默降级，
+    或者直接撞上该档模型的参数区间报 400。
+
+    ``profile_id`` 为 ``None`` 时按当前生效档位（``settings.profile_name``，
+    默认 ``local_dev``）解析——与 ``video_generation_service`` 未传档位时的
+    回落口径完全一致，因此默认档行为零变化。
+
+    未知档位名会在这里抛中文 400（由 ``get_profile`` 负责），绝不静默退回默认档。
+    """
+    profile = resolve_profile(profile_id)
+    width, height = profile["video_size"]
+    name = str(profile.get("profile_name") or profile.get("name") or "")
+    is_default = name == DEFAULT_PROFILE_NAME
+    return {
+        "width": int(width),
+        "height": int(height),
+        "fps": int(profile["video_fps"]),
+        "steps": int(profile["video_steps"]),
+        "profile_id": name or None,
+        "source": "profile",
+        "source_label": (
+            f"档位 {name}（{profile.get('label') or name}"
+            + ("，默认档" if is_default else "")
+            + "）"
+        ),
+    }
+
+
+def _shot_summary(db: Session, shot: Shot) -> dict:
+    """重做回执里的镜头现状（前端据此就地刷新这一行，不需要整页重载）。"""
+    image = _selected_image(db, shot.id)
+    video, video_path = _latest_video(db, shot.id)
+    voice, voice_path, fell_back = _selected_voice(db, shot.id)
+    return {
+        "shot_id": shot.id,
+        "shot_index": shot.shot_index,
+        "duration": int(shot.duration or 0),
+        "production_outdated": bool(shot.production_outdated),
+        "image_asset_id": image.asset_id if image else None,
+        "image_url": _asset_url(image.asset_id) if image else None,
+        "video_asset_id": video.asset_id if (video and video_path) else None,
+        "video_url": _asset_url(video.asset_id) if (video and video_path) else None,
+        "voice_asset_id": voice.asset_id if voice else None,
+        "voice_url": _asset_url(voice.asset_id) if voice_path else None,
+        "voice_version": voice.version if voice else None,
+        "voice_fell_back": fell_back,
+    }
+
+
 __all__ = [
     "MIN_SEGMENT_SECONDS",
     "PROVIDER_NAME",
     "SUBTITLE_MODES",
     "TARGET_TYPE",
     "VOICE_TAIL_PADDING",
+    "DEGRADATION_LABELS",
+    "REWORK_ACTIONS",
+    "SEGMENT_CACHE_DIR",
     "build_manifest",
     "cancel_job",
+    "clear_segment_cache",
     "create_job",
+    "fast_recompose",
     "get_export",
     "get_export_file",
     "get_export_out",
+    "get_episode_timeline",
     "get_export_subtitle",
     "get_job",
     "get_job_out",
@@ -1725,6 +2852,7 @@ __all__ = [
     "release_preview",
     "resolve_bgm_asset",
     "retry_job",
+    "rework_shot",
     "run_job",
     "verify_frozen_bgm",
 ]
