@@ -8,11 +8,11 @@ from sqlalchemy.orm import Session
 
 from app.core.paths import SCOPE_OUTPUT, TraversalPathError, get_storage
 from app.database.models import (
-    Asset, Character, Episode, GenerationJob, ProductionState, Prop, Scene, Shot, ShotEntityLink,
-    ShotImage, ShotVideo,
+    Asset, Character, Episode, GenerationJob, ProductionState, Prop, Scene, Shot,
+    ShotImage,
 )
 from app.providers.llm_provider import get_llm_provider
-from app.services import entity_linker, episode_service, workflow_service
+from app.services import entity_linker, episode_service, shot_cleanup, workflow_service
 
 MAX_CONTEXT_CHARS = 28000
 
@@ -599,8 +599,11 @@ async def generate_storyboard(db: Session, project_id: str, episode_id: str) -> 
             ).count()
             if active_jobs:
                 raise ValueError("旧镜头仍有排队或生成中的任务，请先停止任务再重新生成")
-            for model in (ShotEntityLink, ShotVideo, ShotImage, GenerationJob):
-                db.query(model).filter(model.shot_id.in_(stale_ids)).delete(synchronize_session=False)
+            # 删除顺序必须遵守外键依赖：shot_voices / shot_videos / shot_images /
+            # shot_entity_links 先删，再删 generation_jobs，最后才允许删 shots。
+            # 统一走 shot_cleanup，杜绝“新增版本表后某条删除路径漏删”再次引发
+            # (sqlite3.IntegrityError) FOREIGN KEY constraint failed（例如 shot_voices）。
+            shot_cleanup.purge_shot_dependents(db, stale_ids)
             db.query(Shot).filter(Shot.id.in_(stale_ids)).delete(synchronize_session=False)
         db.commit()
         await entity_linker.link_episode(db, episode_id)
