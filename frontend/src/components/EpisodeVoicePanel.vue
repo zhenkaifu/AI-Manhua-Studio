@@ -18,15 +18,40 @@
  *   - 声音默认「按角色默认音色」逐镜解析（不再把整集强行套成同一个声音），
  *     只有作者显式切换成「统一指定声音」时才传固定音色。
  */
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { api } from '../services/api';
 import { missingCounts, missingSummary, mixReadiness, seconds } from './stages/voiceMix';
 
 const props = defineProps({
   episodeId: { type: String, default: '' },
   episodes: { type: Array, default: () => [] },
+  /**
+   * 作为「分镜制作 → 步骤 2 · 角色配音」子视图嵌入时，父级 ``StoryboardStage``
+   * 已经有剧集下拉框了，这里必须隐藏重复的那一份，否则同一屏会出现两个
+   * 语义相同却互不同步的剧集选择器。
+   */
+  showEpisodeSelector: { type: Boolean, default: true },
+  /**
+   * 父级从步骤 1（分镜镜头）跳过来时传入要定位的镜头 id：对应卡片高亮 + 平滑滚动。
+   * 默认空字符串 = 不聚焦任何镜头，独立使用（整集配音工作台）时行为完全不变。
+   */
+  focusedShotId: { type: String, default: '' },
 });
-const emit = defineEmits(['error', 'select-episode', 'refresh']);
+const emit = defineEmits([
+  'error',
+  'select-episode',
+  'refresh',
+  /**
+   * T12 步骤 2 双向联动事件（父级未监听时 emit 是无副作用的 no-op，
+   * 因此对既有独立用法零影响）：
+   *   - ``edit-shot(shotId)``：跳回步骤 1 编辑该镜的画面 / 对白 / 资产关联；
+   *   - ``open-shot-detail(shot)``：按需打开 ShotVoicePanel 做单镜精调；
+   *   - ``go-storyboard()``：本集还没有镜头时，引导去步骤 1 生成分镜。
+   */
+  'edit-shot',
+  'open-shot-detail',
+  'go-storyboard',
+]);
 
 const data = ref(null);
 const config = ref(null);
@@ -116,6 +141,20 @@ const episodeLabel = computed(() => {
 });
 
 const shots = computed(() => data.value?.shots ?? []);
+/**
+ * 本集是否已经**确认**没有任何分镜镜头（而不是还在加载）。
+ * 为 true 时整集参数 / 情绪预设 / 体检 / 时长同步区块全部收起：那些控件在
+ * 0 镜头下必然无对象可操作，属于「满屏禁用控件」的误导性 UI。
+ * 注意必须区分「还在加载」（``!data``），否则首帧会闪一次空状态。
+ */
+const noShots = computed(() => Boolean(data.value) && shots.value.length === 0);
+/**
+ * T12 聚焦定位状态：``focusedScrolled`` 记住已经滚动过的镜头 id（去抖，
+ * 避免 2.5 秒轮询刷新 data 时把页面反复抢回同一镜头）；
+ * ``rootEl`` 是组件根节点，聚焦查找只限本组件内，避免同页多实例滚错卡片。
+ */
+const focusedScrolled = ref('');
+const rootEl = ref(null);
 const activeShots = computed(() => shots.value.filter((s) => s.active_job));
 const doneShots = computed(() =>
   shots.value.filter((s) => s.selected_voice_id).length
@@ -732,8 +771,66 @@ watch(
     shotVoice.value = {};
     notice.value = '';
     error.value = '';
+    // 切集后上次的聚焦去抖必须复位，否则新一集同 id 镜头不会滚动
+    focusedScrolled.value = '';
     load();
     loadMissing(true);
+  }
+);
+
+/**
+ * T12：步骤 2 聚焦联动。
+ *
+ * ``focusedShotId`` 由父级（步骤 1）传入，用来把作者从「镜头列表」直接带到
+ * 本集配音里对应的那一镜。要求：
+ *   1. 卡片高亮（模板里 :class="{ focused: ... }"）；
+ *   2. 平滑滚动到视野中央（scrollIntoView + block: 'center'）。
+ *
+ * 去抖：``focusedScrolled`` 记住已经滚过的镜头 id，避免每 2.5 秒一次的轮询
+ * 刷新 data 时反复把页面抢回该镜头（那会让作者无法往下看别的镜头）。
+ * 容错：jsdom / 未挂载 / 镜头不在本集时一律静默跳过，绝不抛错。
+ */
+async function scrollToFocusedShot() {
+  const sid = props.focusedShotId;
+  if (!sid) {
+    focusedScrolled.value = '';
+    return;
+  }
+  if (focusedScrolled.value === sid) return;
+  await nextTick();
+  const root = rootEl.value;
+  // 未挂载 / jsdom / 无 DOM：静默跳过，绝不抛错
+  if (!root || typeof root.querySelector !== 'function') return;
+  let el = null;
+  try {
+    el = root.querySelector(`.ev-shot[data-shot-id="${sid}"]`);
+  } catch {
+    el = null; // 非法选择器（极端 id）时退化为「不滚动」，不影响任何其它逻辑
+  }
+  // 数据还没回来（或该镜头不属于本集）：不标记已滚，等 data 变化后重试
+  if (!el) return;
+  focusedScrolled.value = sid;
+  if (typeof el.scrollIntoView === 'function') {
+    try {
+      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    } catch {
+      el.scrollIntoView(); // 老浏览器不支持 options 时的安全回退（仍是原生滚动）
+    }
+  }
+}
+
+watch(
+  () => props.focusedShotId,
+  () => {
+    focusedScrolled.value = '';
+    scrollToFocusedShot();
+  },
+  { immediate: true }
+);
+watch(
+  () => data.value,
+  () => {
+    scrollToFocusedShot();
   }
 );
 
@@ -765,7 +862,7 @@ defineExpose({ load });
 </script>
 
 <template>
-  <section class="episode-voice">
+  <section ref="rootEl" class="episode-voice">
     <header class="ev-heading">
       <div>
         <span>EDGE-TTS · 整集配音</span>
@@ -776,7 +873,12 @@ defineExpose({ load });
         </p>
       </div>
       <div class="ev-heading-actions">
+        <!--
+          T12：嵌入「步骤 2 · 角色配音」子视图时父级已有剧集下拉框，
+          这里隐藏重复的一份（showEpisodeSelector=false），避免两个互不同步的选择器。
+        -->
         <select
+          v-if="showEpisodeSelector"
           :value="episodeId"
           aria-label="选择剧集"
           @change="emit('select-episode', $event.target.value)"
@@ -789,6 +891,7 @@ defineExpose({ load });
         <button
           class="btn primary"
           :disabled="allBusy || !voiceShots.length"
+          :title="!voiceShots.length ? '本集还没有可配音的台词镜头，请先在步骤 1 生成分镜并确认台词' : ''"
           @click="generateAll"
         >
           {{ batchBusy ? '正在排队…' : '整集配音' }}
@@ -816,6 +919,12 @@ defineExpose({ load });
     <p v-if="error" class="error">{{ error }}</p>
     <p v-if="notice" class="ev-notice">{{ notice }}</p>
 
+    <!--
+      T12：0 镜头时整集参数 / 情绪预设 / 概览 / 缺音体检 / 时长同步全部收起。
+      这些控件在「还没有任何镜头」时没有任何操作对象，铺满禁用控件只会误导作者；
+      只有确认是 0 镜头（noShots）才收起，仍在加载时保持原样避免首帧闪烁。
+    -->
+    <template v-if="!noShots">
     <div class="ev-form">
       <label>
         声音策略
@@ -1036,10 +1145,28 @@ defineExpose({ load });
         </p>
       </div>
     </div>
+    </template>
 
     <div v-if="loading && !data" class="ev-empty">正在读取整集配音状态…</div>
-    <div v-else-if="data && !shots.length" class="ev-empty">
-      本集还没有分镜，请先在「分镜制作」生成镜头。
+    <!--
+      T12 前置引导空状态：本集 0 镜头时给出可执行的下一步，而不是一句「请先生成」。
+      按钮触发 go-storyboard，由父级真正切到「步骤 1 · 分镜镜头」。
+    -->
+    <div v-else-if="noShots" class="ev-empty ev-empty-guide">
+      <strong>当前剧集还没有分镜镜头</strong>
+      <p>
+        角色配音是按「每个镜头的台词」逐镜生成的。请先在「步骤 1 · 分镜镜头」生成并确认
+        镜头与台词，再回到这里为角色配音——否则这里的音色、情绪预设与时长同步都没有作用对象。
+      </p>
+      <div class="ev-empty-actions">
+        <button class="btn primary" @click="emit('go-storyboard')">
+          前往步骤 1 · 制作分镜镜头
+        </button>
+        <button class="btn ghost" :disabled="loading" @click="load()">重新检查本集镜头</button>
+      </div>
+      <p class="ev-hint">
+        提示：从步骤 1 的镜头卡片点「单镜精调 / 音色」，可以直接带着该镜头回到这里。
+      </p>
     </div>
 
     <div v-else-if="data" class="ev-list">
@@ -1047,7 +1174,8 @@ defineExpose({ load });
         v-for="shot in shots"
         :key="shot.shot_id"
         class="ev-shot"
-        :class="{ selected: !!shot.selected_voice_id }"
+        :data-shot-id="shot.shot_id"
+        :class="{ selected: !!shot.selected_voice_id, focused: focusedShotId === shot.shot_id }"
       >
         <div class="ev-shot-head">
           <span class="ev-index">{{ String(shot.shot_index).padStart(2, '0') }}</span>
@@ -1201,7 +1329,8 @@ defineExpose({ load });
             </button>
           </template>
           <span v-else class="ev-hint">
-            本镜没有台词，不需要配音；如需人声请回到剧本补台词后再刷新。
+            本镜没有台词，暂时没有可配音的内容；成片这一镜会是静音画面。
+            需要人声的话，点下方「编辑分镜」回到步骤 1 补写对白，再回来生成配音。
           </span>
           <button class="btn ghost small" @click="toggleShot(shot)">
             {{ openShotId === shot.shot_id ? '收起版本' : `查看 ${shot.voices.length} 个版本` }}
@@ -1229,6 +1358,36 @@ defineExpose({ load });
             }}
           </button>
           <span v-else class="ev-hint">无台词镜头没有可混音的音轨，因此没有合音预览。</span>
+        </div>
+
+        <!--
+          T12 步骤 2 双向联动：每个镜头都能「就地精调」或「跳回步骤 1 改分镜」。
+          两个按钮都无前置条件（无台词镜头同样可用），因此不存在死按钮：
+            · 单镜精调 → 父级打开 ShotVoicePanel（台词微调 / 角色默认音色 / 单镜时长同步）；
+            · 编辑分镜 → 父级切回步骤 1 并选中该镜头补写对白、改画面与资产关联。
+        -->
+        <div class="ev-shot-link">
+          <button
+            class="btn secondary small"
+            title="可单独微调本镜配音台词、保存角色默认音色与同步本镜时长"
+            @click="emit('open-shot-detail', shot)"
+          >
+            单镜精调 / 音色
+          </button>
+          <button
+            class="btn ghost small"
+            title="跳回步骤 1 编辑该镜头的画面、对白与资产关联"
+            @click="emit('edit-shot', shot.shot_id)"
+          >
+            {{ shot.has_dialogue ? '编辑分镜' : '编辑分镜（补写对白）' }}
+          </button>
+          <span class="ev-hint">
+            {{
+              shot.has_dialogue
+                ? '单镜精调不影响其它镜头：台词、角色默认音色与单镜时长同步都在那里改。'
+                : '本镜缺台词，点「编辑分镜」回到步骤 1 填写对白后即可配音。'
+            }}
+          </span>
         </div>
 
         <!-- 合音不可用的客观原因：原样展示后端 reasons，避免点了没反应 -->
@@ -1448,6 +1607,9 @@ defineExpose({ load });
 .ev-list{display:flex;flex-direction:column;gap:10px;margin-top:14px}
 .ev-shot{border:1px solid var(--border);border-radius:10px;padding:14px 16px;background:var(--surface)}
 .ev-shot.selected{border-color:#c8d2f2;background:#fbfcff}
+/* T12：从步骤 1 跳过来时高亮定位到的那一镜，让作者一眼确认「就是这个镜头」 */
+.ev-shot.focused{border-color:var(--accent);box-shadow:0 0 0 2px var(--accent-soft)}
+.ev-shot.focused .ev-index{color:var(--accent)}
 .ev-shot-head{display:grid;grid-template-columns:38px minmax(0,1fr) auto;gap:12px;align-items:start}
 .ev-index{display:grid;place-items:center;width:32px;height:32px;border-radius:8px;background:var(--page);color:var(--text-secondary);font-size:12px;font-weight:700}
 .ev-shot-info strong{font-size:13px;display:block}
@@ -1493,6 +1655,19 @@ defineExpose({ load });
 .ev-version audio{width:100%;max-width:360px;height:32px}
 .ev-version .btn{margin-top:7px}
 .ev-empty{padding:50px 20px;text-align:center;color:var(--text-secondary);font-size:13px}
+/* T12：0 镜头前置引导卡（不再是「一句无可操作的空话」） */
+.ev-empty-guide{
+  display:flex;flex-direction:column;align-items:center;gap:10px;
+  padding:38px 24px;margin-top:14px;text-align:center;
+  border:1px dashed var(--border-strong);border-radius:12px;background:var(--surface);
+}
+.ev-empty-guide strong{font-size:14px;color:var(--text)}
+.ev-empty-guide p{margin:0;max-width:620px;line-height:1.75;font-size:12px}
+.ev-empty-guide .ev-hint{font-size:11px}
+.ev-empty-actions{display:flex;gap:8px;flex-wrap:wrap;justify-content:center;margin-top:2px}
+/* 逐镜双向联动操作区：编辑分镜 / 单镜精调与上面主操作栏同排但视觉弱化 */
+.ev-shot-link{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:10px;padding-top:10px;border-top:1px dashed var(--border-light)}
+.ev-shot-link .ev-hint{flex:1 1 220px;min-width:0}
 .btn.small{font-size:11px;padding:7px 11px}
 @media(max-width:1000px){.ev-form{grid-template-columns:repeat(2,minmax(0,1fr))}}
 </style>

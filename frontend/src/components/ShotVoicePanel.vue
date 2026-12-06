@@ -27,8 +27,25 @@ const props = defineProps({
   shotId: { type: String, default: '' },
   shotIndex: { type: Number, default: 0 },
   dialogue: { type: String, default: '' },
+  /**
+   * T12：作为「步骤 2 · 单镜精调」面板嵌入时，整集批量配音已经在整集工作台里
+   * 提供过了，抽屉里再出现一次属于重复主操作，因此允许隐藏（默认仍显示，
+   * 保持「分镜制作」侧既有用法零变化）。
+   */
+  showEpisodeBatchButton: { type: Boolean, default: true },
+  /**
+   * T12：为 true 时在顶部操作区提供「编辑该镜分镜」（默认 false，
+   * 既有独立嵌入场景不受影响），点击后 emit('edit-shot', props.shotId)，
+   * 由父级切回步骤 1 并选中该镜头补写对白 / 改画面。
+   */
+  showBackToShotButton: { type: Boolean, default: false },
 });
-const emit = defineEmits(['error', 'refresh']);
+const emit = defineEmits([
+  'error',
+  'refresh',
+  // T12：跳回步骤 1 编辑该镜分镜（父级未监听时为无害 no-op）
+  'edit-shot',
+]);
 
 const config = ref(null);
 const voices = ref([]);
@@ -566,11 +583,29 @@ onBeforeUnmount(() => {
         </p>
       </div>
       <div class="voice-heading-actions">
-        <button class="btn secondary" :disabled="busy || !hasDialogue" @click="generateEpisode">
+        <!--
+          T12：嵌入「步骤 2 单镜精调」抽屉时，整集批量配音由整集工作台统一提供，
+          这里可通过 showEpisodeBatchButton=false 隐藏，避免同一屏两个「整集配音」入口。
+        -->
+        <button
+          v-if="showEpisodeBatchButton"
+          class="btn secondary"
+          :disabled="busy || !hasDialogue"
+          @click="generateEpisode"
+        >
           整集配音
         </button>
         <button class="btn primary" :disabled="busy || !hasDialogue || !!activeJob" @click="generate()">
           {{ versions.length ? '生成新版本' : '生成配音' }}
+        </button>
+        <!-- 无前置条件：无台词镜头也需要它回到步骤 1 补对白，因此不是死按钮 -->
+        <button
+          v-if="showBackToShotButton"
+          class="btn ghost"
+          title="跳回步骤 1 编辑该镜头的画面、对白与资产关联"
+          @click="emit('edit-shot', props.shotId)"
+        >
+          编辑该镜分镜
         </button>
       </div>
     </header>
@@ -580,6 +615,11 @@ onBeforeUnmount(() => {
     </p>
     <p v-if="!hasDialogue" class="voice-warn">
       该镜头还没有台词，请先在「分镜制作」里填写对白。
+      <template v-if="showBackToShotButton">
+        <button class="btn ghost small voice-warn-action" @click="emit('edit-shot', props.shotId)">
+          编辑该镜分镜
+        </button>
+      </template>
     </p>
     <p v-if="error" class="error">{{ error }}</p>
     <p v-if="notice" class="voice-notice">{{ notice }}</p>
@@ -898,6 +938,7 @@ onBeforeUnmount(() => {
 .voice-actions{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:14px}
 .voice-hint{font-size:11px;color:var(--text-tertiary)}
 .voice-warn{background:#fff7e8;border:1px solid #eed9ac;color:#8a5a12;padding:10px 12px;border-radius:8px;font-size:12px;margin:14px 0 0}
+.voice-warn-action{margin-left:8px;vertical-align:middle}
 .voice-notice{background:#edf8f2;color:#236a47;padding:10px 12px;border-radius:8px;font-size:12px}
 .voice-preview{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-top:12px;padding:12px;background:var(--page);border-radius:9px}
 .voice-preview>div{display:flex;flex-direction:column;gap:3px;font-size:12px}
