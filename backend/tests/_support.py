@@ -61,6 +61,7 @@ MIGRATION_CHAIN = (
     "migrate_voice_generation",
     "migrate_episode_export",
     "migrate_character_default_voice",
+    "migrate_autopilot_runs",
 )
 
 

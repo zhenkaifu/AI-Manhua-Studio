@@ -561,3 +561,164 @@ def migrate_episode_export() -> dict:
     # 保证 ORM 模型与表定义一致（新库直接建表，旧库由上面的 DDL 兼容）
     Base.metadata.create_all(engine, tables=[EpisodeExport.__table__])
     return {"table_created": created}
+
+
+# ---------- T6：小说直出全自动编排（Autopilot） ----------
+
+AUTOPILOT_COLUMNS: dict[str, str] = {
+    "episode_id": "ALTER TABLE autopilot_runs ADD COLUMN episode_id VARCHAR(64)",
+    "profile_id": "ALTER TABLE autopilot_runs ADD COLUMN profile_id VARCHAR(64)",
+    "profile_snapshot_json": (
+        "ALTER TABLE autopilot_runs ADD COLUMN profile_snapshot_json "
+        "TEXT NOT NULL DEFAULT '{}'"
+    ),
+    "status": (
+        "ALTER TABLE autopilot_runs ADD COLUMN status "
+        "VARCHAR(20) NOT NULL DEFAULT 'pending'"
+    ),
+    "current_step": (
+        "ALTER TABLE autopilot_runs ADD COLUMN current_step VARCHAR(40)"
+    ),
+    "steps_json": (
+        "ALTER TABLE autopilot_runs ADD COLUMN steps_json "
+        "TEXT NOT NULL DEFAULT '[]'"
+    ),
+    "current_shot_index": (
+        "ALTER TABLE autopilot_runs ADD COLUMN current_shot_index INTEGER"
+    ),
+    "total_shots": "ALTER TABLE autopilot_runs ADD COLUMN total_shots INTEGER",
+    "export_id": "ALTER TABLE autopilot_runs ADD COLUMN export_id VARCHAR(64)",
+    "error_message": "ALTER TABLE autopilot_runs ADD COLUMN error_message TEXT",
+    "created_at": "ALTER TABLE autopilot_runs ADD COLUMN created_at DATETIME",
+    "updated_at": "ALTER TABLE autopilot_runs ADD COLUMN updated_at DATETIME",
+    "started_at": "ALTER TABLE autopilot_runs ADD COLUMN started_at DATETIME",
+    "finished_at": "ALTER TABLE autopilot_runs ADD COLUMN finished_at DATETIME",
+}
+
+
+def migrate_autopilot_runs() -> dict:
+    """新增 ``autopilot_runs`` 表与索引，幂等。
+
+    设计要点：
+        * **旧库向后兼容**：全新库直接由 ORM 建完整表；已有库用
+          ``CREATE TABLE IF NOT EXISTS`` 建表后再补缺失列（``PRAGMA table_info``
+          比对），因此升级过的旧库、半升级库、全新库三种状态都能收敛到同一形态；
+        * **只增不改**：不触碰 ``projects`` / ``episodes`` / ``generation_jobs``
+          等既有表的任何一行，作者的既有项目与成片不受影响；
+        * 可重复执行：第二次调用不再产生任何 DDL（``already_applied`` 为真）。
+    """
+    from app.database.connection import Base
+    from app.database.models import AutopilotRun
+
+    created = False
+    added: list[str] = []
+    with engine.begin() as conn:
+        existing_tables = {
+            r[0]
+            for r in conn.execute(
+                text("SELECT name FROM sqlite_master WHERE type = 'table'")
+            )
+        }
+        created = "autopilot_runs" not in existing_tables
+        conn.execute(text(
+            "CREATE TABLE IF NOT EXISTS autopilot_runs ("
+            "id VARCHAR(64) NOT NULL PRIMARY KEY, "
+            "project_id VARCHAR(64) NOT NULL, "
+            "episode_id VARCHAR(64), "
+            "profile_id VARCHAR(64), "
+            "profile_snapshot_json TEXT NOT NULL DEFAULT '{}', "
+            "status VARCHAR(20) NOT NULL DEFAULT 'pending', "
+            "current_step VARCHAR(40), "
+            "steps_json TEXT NOT NULL DEFAULT '[]', "
+            "current_shot_index INTEGER, "
+            "total_shots INTEGER, "
+            "export_id VARCHAR(64), "
+            "error_message TEXT, "
+            "created_at DATETIME, "
+            "updated_at DATETIME, "
+            "started_at DATETIME, "
+            "finished_at DATETIME, "
+            "FOREIGN KEY(project_id) REFERENCES projects(id), "
+            "FOREIGN KEY(episode_id) REFERENCES episodes(id), "
+            "FOREIGN KEY(export_id) REFERENCES episode_exports(id))"
+        ))
+        existing_columns = {
+            r[1] for r in conn.execute(text("PRAGMA table_info(autopilot_runs)"))
+        }
+        for column, ddl in AUTOPILOT_COLUMNS.items():
+            if column not in existing_columns:
+                conn.execute(text(ddl))
+                added.append(column)
+        for name, ddl in (
+            (
+                "ix_autopilot_runs_project_id",
+                "CREATE INDEX IF NOT EXISTS ix_autopilot_runs_project_id "
+                "ON autopilot_runs(project_id)",
+            ),
+            (
+                "ix_autopilot_runs_episode_id",
+                "CREATE INDEX IF NOT EXISTS ix_autopilot_runs_episode_id "
+                "ON autopilot_runs(episode_id)",
+            ),
+            (
+                "ix_autopilot_runs_status",
+                "CREATE INDEX IF NOT EXISTS ix_autopilot_runs_status "
+                "ON autopilot_runs(status)",
+            ),
+        ):
+            conn.execute(text(ddl))
+    # 保证 ORM 模型与表定义一致（新库直接建表，旧库由上面的 DDL 兼容）
+    Base.metadata.create_all(engine, tables=[AutopilotRun.__table__])
+    return {
+        "table_created": created,
+        "columns_added": added,
+        "already_applied": not created and not added,
+    }
+
+
+# ---------- 迁移注册表：新增迁移必须在这里登记 ----------
+
+#: 生产启动时按顺序执行的迁移名（顺序 = 依赖顺序，**只增不改**）。
+#:
+#: 为什么要有这张表：T6 评审反馈指出 ``migrate_autopilot_runs()`` 写好了却没有任何
+#: 调用点——「函数存在但没人调用」等于迁移没落地，旧库升级后照样缺表。这张表是
+#: **唯一登记处**：新增迁移只改这里，启动入口 :func:`run_all_migrations` 自动带上。
+MIGRATION_SEQUENCE: tuple[str, ...] = (
+    "migrate_shot_image_versions",
+    "migrate_prompt_editing",
+    "migrate_generation_progress",
+    "migrate_production_system",
+    "migrate_story_first_workflow",
+    "migrate_voice_generation",
+    "migrate_episode_export",
+    "migrate_character_default_voice",
+    "migrate_autopilot_runs",
+)
+
+
+def run_all_migrations() -> dict[str, dict]:
+    """按 :data:`MIGRATION_SEQUENCE` 顺序跑完整迁移链，返回各步结果。
+
+    整套迁移都是幂等的，因此本函数可以安全地在每次启动、每次测试建库、
+    worker 重启时重复调用；返回值用于启动日志（只打印真正有变更的项）。
+    """
+    results: dict[str, dict] = {}
+    for name in MIGRATION_SEQUENCE:
+        migration = globals().get(name)
+        if migration is None:  # 登记名写错时必须炸掉，绝不允许静默跳过迁移
+            raise RuntimeError(f"迁移注册表引用了不存在的迁移函数：{name}")
+        results[name] = migration()
+    return results
+
+
+def pending_tables() -> set[str]:
+    """返回注册表声明、但当前库里还不存在的表（供启动自检 / 体检脚本使用）。"""
+    expected = {"autopilot_runs"}
+    with engine.connect() as conn:
+        existing = {
+            r[0]
+            for r in conn.execute(
+                text("SELECT name FROM sqlite_master WHERE type = 'table'")
+            )
+        }
+    return expected - existing

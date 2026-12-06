@@ -442,3 +442,62 @@ class EpisodeExport(Base):
     #: 合成过程中产生、需要用户知道的提示（例如「字幕字体缺失，仅输出 SRT」）
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+AUTOPILOT_TERMINAL_STATUSES = ("completed", "failed", "cancelled")
+
+
+class AutopilotRun(Base):
+    """一次「小说直出」全自动编排运行（T6）。
+
+    一行 = 一条从小说原文到整集 MP4 的无人值守流水线。它保存的是**运行事实**：
+
+        * 跑在哪个项目 / 哪一集、用哪个算力档位（连带整份 Profile 快照）；
+        * 10 个步骤各自的 ``status`` / 起止时间 / 耗时 / 摘要 / 产物引用 / 错误，
+          所以失败时能精确停在出错那一步，而不是「整条链路重跑」；
+        * ``current_shot_index`` / ``total_shots``：逐镜阶段的真实进度
+          （不是伪造的百分比）；
+        * ``export_id``：真正落盘的成片版本（``episode_exports`` 主键）。
+
+    断点续跑语义：``steps_json`` 里已 ``completed`` 的步骤在 ``resume_run`` 时
+    直接跳过——它们对应的产物（剧本 / 定稿图 / 配音 / 视频 / 成片）都已经落库，
+    重跑只会白烧算力并覆盖作者已确认的结果。
+    """
+
+    __tablename__ = "autopilot_runs"
+
+    id: Mapped[str] = mapped_column(
+        String(64), primary_key=True, default=lambda: generate_id("autopilot")
+    )
+    project_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("projects.id"), index=True
+    )
+    episode_id: Mapped[str | None] = mapped_column(
+        String(64), ForeignKey("episodes.id"), index=True, nullable=True
+    )
+    #: 本次运行冻结的算力/模型档位名（``local_dev`` / ``cloud_hq``…）
+    profile_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    #: 整份 Profile 快照（JSON）：排队期间切档不会让本次运行漂移
+    profile_snapshot_json: Mapped[str] = mapped_column(
+        Text, nullable=False, default="{}"
+    )
+    #: pending / running / completed / failed / cancelled
+    status: Mapped[str] = mapped_column(String(20), default="pending", index=True)
+    #: 正在执行（或失败所在）的步骤 key，取值见 AUTOPILOT_STEPS
+    current_step: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    #: 10 步的逐条状态（JSON 数组），元素字段见 autopilot_service._step_out
+    steps_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+    #: 逐镜阶段（出图 / 视频）已处理到的镜头序号，真实进度而非假百分比
+    current_shot_index: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    total_shots: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    export_id: Mapped[str | None] = mapped_column(
+        String(64), ForeignKey("episode_exports.id"), nullable=True
+    )
+    #: 中文失败原因（精确到步骤），供前端直接展示
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, default=utcnow, onupdate=utcnow
+    )
+    started_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
