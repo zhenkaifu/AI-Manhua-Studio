@@ -17,7 +17,11 @@
 4. ``GET /episodes/{id}/exports``：``active_job`` / ``latest_job`` / ``exports``
    三个键齐全，成片的 BGM 参数冻结在 ``config`` 里（前端完成回执与版本列表读它）；
 5. BGM 素材上传后的字段（``file_size`` / ``is_audio``）与导出任务回执
-   （``has_bgm``）各就各位——两处字段名不同，不能混用。
+   （``has_bgm``）各就各位——两处字段名不同，不能混用；
+6. 缺配音镜头清单（``missing_voice`` / ``missing_voice_count`` /
+   ``voice_notice`` / ``missing_voice_fill``）与合音预览体检
+   （``mix-info`` 的 ``ready`` / ``preview_url`` / ``reasons``）——前端据此
+   渲染「缺配音」警示条与「试听合音」按钮，字段缺失会静默变成死 UI。
 
 全部依托 conftest 的 ``client`` / ``db_session`` fixture：临时 SQLite + 临时
 媒体根目录，不连真实 ``data/``、不访问网络、不拉起 ComfyUI。
@@ -33,6 +37,7 @@ import pytest
 from app.core.config import settings
 from app.database.models import Episode, EpisodeExport, GenerationJob, Project, Shot
 from app.services import episode_export_service as export_service
+from app.services import voice_generation_service as voice_service
 from app.services import video_generation_service as video_service
 
 PREFIX = settings.api_prefix
@@ -352,3 +357,152 @@ def test_export_preflight_reports_bgm_reference_health(client):
     assert bad.status_code == 200
     assert bad.json()["bgm"]["ok"] is False
     assert "不存在" in (bad.json()["bgm"]["detail"] or "")
+
+
+# ------------------------------------ 6. 缺配音清单 / 合音预览的前端契约
+
+
+#: 前端「缺配音警示条」与「一键补配」按钮读取的键（少一个就渲染成死 UI）。
+MISSING_VOICE_ITEM_KEYS = {
+    "shot_id",
+    "shot_index",
+    "dialogue",
+    "status",
+    "reason",
+    "hint",
+    "action",
+    "recommended_voice",
+    "fill_url",
+}
+
+
+def test_preflight_exposes_every_key_the_missing_voice_banner_reads(client):
+    """导出前体检的缺配音字段必须齐全，且文案可直接展示给作者。"""
+    seeded = _seed(client)  # 镜头 1 有台词无配音；镜头 2 无台词
+    body = client.get(
+        f"{PREFIX}/episodes/{seeded['episode_id']}/export/preflight"
+    ).json()
+
+    assert body["missing_voice_count"] == 1
+    assert body["missing_voice_unmeasured_count"] == 0
+    item = body["missing_voice"][0]
+    missing = MISSING_VOICE_ITEM_KEYS - set(item)
+    assert not missing, f"缺配音清单缺少前端读取的字段：{sorted(missing)}"
+    assert item["shot_index"] == 1
+    assert item["status"] == voice_service.MISSING_VOICE_NO_VOICE
+    assert item["action"] == voice_service.FILL_ACTION_GENERATE
+    assert "镜头 1" in item["reason"] and "配音" in item["reason"]
+    assert "一键补配" in item["hint"]
+    # 无台词镜头绝不进缺配音清单（否则会出现永远点不掉的假警告）
+    assert all(entry["shot_index"] != 2 for entry in body["missing_voice"])
+    # 提示语与补配入口都必须真实存在（不是死按钮）
+    assert "1 个镜头缺配音" in body["voice_notice"]
+    assert body["missing_voice_fill"]["available"] is True
+    assert body["missing_voice_fill"]["label"]
+    assert body["missing_voice_fill"]["url"].endswith("/voices/fill-missing")
+    assert body["missing_voice_fill"]["check_url"].endswith("/voices/missing")
+
+
+def _add_voice(db, shot, *, project_id: str, seconds: float = 0.4):
+    """给镜头补一条「已定稿、可播放」的配音（真实 WAV，ffprobe 可读时长）。"""
+    from app.database.models import Asset, GenerationJob, ShotVoice
+
+    rel = f"projects/{project_id}/voices/{shot.id}_t5.wav"
+    from app.core import paths
+
+    path = paths.data_dir() / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(_wav_bytes(seconds))
+    asset = Asset(project_id=project_id, asset_type="shot_voice",
+                  file_path=rel, mime_type="audio/wav")
+    db.add(asset)
+    db.commit()
+    job = GenerationJob(
+        project_id=project_id, episode_id=shot.episode_id, shot_id=shot.id,
+        target_type="voice", target_id=shot.id, prompt=shot.dialogue or "", seed=0,
+    )
+    db.add(job)
+    db.commit()
+    voice = ShotVoice(
+        shot_id=shot.id, asset_id=asset.id, generation_job_id=job.id,
+        version=1, text=shot.dialogue or "", voice="zh-CN-YunxiNeural",
+        duration=seconds, is_selected=True,
+    )
+    db.add(voice)
+    db.commit()
+    return voice
+
+
+def test_fully_voiced_episode_shows_no_warning_and_no_fill_button(client):
+    """整集都有配音时清单为空、``available`` 为 False，前端不会显示假警告。"""
+    seeded = _seed(client, dialogues=("林昭：这条街我走过一千次。", "老周：走慢点。"))
+    db = client.isolated_db.session()
+    try:
+        shots = (
+            db.query(Shot).filter(Shot.episode_id == seeded["episode_id"])
+            .order_by(Shot.shot_index).all()
+        )
+        for shot in shots:
+            _add_voice(db, shot, project_id=seeded["project_id"])
+        episode_id = seeded["episode_id"]
+    finally:
+        db.close()
+
+    body = client.get(f"{PREFIX}/episodes/{episode_id}/export/preflight").json()
+    assert body["missing_voice"] == []
+    assert body["missing_voice_count"] == 0
+    assert body["voice_notice"] is None
+    assert body["missing_voice_fill"]["available"] is False
+
+    report = client.get(f"{PREFIX}/episodes/{episode_id}/voices/missing").json()
+    assert report["count"] == 0
+    assert report["fill_available"] is False
+    assert report["notice"] is None
+    assert report["voiced_shot_count"] == 2
+
+
+def test_partially_voiced_episode_lists_only_the_unvoiced_shot(client):
+    """只有部分镜头缺配音时，清单必须精确指向缺的那一个（不多不少）。"""
+    seeded = _seed(client, dialogues=("林昭：这条街我走过一千次。", "老周：走慢点。"))
+    db = client.isolated_db.session()
+    try:
+        first = (
+            db.query(Shot).filter(Shot.episode_id == seeded["episode_id"])
+            .order_by(Shot.shot_index).first()
+        )
+        _add_voice(db, first, project_id=seeded["project_id"])
+        episode_id = seeded["episode_id"]
+    finally:
+        db.close()
+
+    body = client.get(f"{PREFIX}/episodes/{episode_id}/export/preflight").json()
+    assert [item["shot_index"] for item in body["missing_voice"]] == [2]
+    assert body["missing_voice_count"] == 1
+    assert "镜头 2" in body["voice_notice"]
+
+
+def test_mix_info_contract_matches_what_the_button_reads(client):
+    """合音预览按钮依赖的 ``ready`` / ``preview_url`` / ``reasons`` 必须自洽。"""
+    seeded = _seed(client)
+    db = client.isolated_db.session()
+    try:
+        shot = (
+            db.query(Shot).filter(Shot.episode_id == seeded["episode_id"])
+            .order_by(Shot.shot_index).first()
+        )
+        shot_id = shot.id
+    finally:
+        db.close()
+
+    body = client.get(f"{PREFIX}/shots/{shot_id}/mix-info").json()
+    for key in ("ready", "preview_url", "reasons", "notice", "cpu_only",
+                "fill_url", "has_dialogue"):
+        assert key in body, f"mix-info 缺少前端读取的字段：{key}"
+    # 既没有视频也没有配音：按钮不可点，且原因可展示（绝不是死按钮）
+    assert body["ready"] is False
+    assert body["preview_url"] is None
+    assert len(body["reasons"]) >= 2
+    assert all("镜头 1" in reason for reason in body["reasons"])
+    assert body["notice"] == body["reasons"][0]
+    assert body["fill_url"].endswith("/voices/fill-missing")
+    assert body["cpu_only"] is True

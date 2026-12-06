@@ -46,6 +46,7 @@ from app.database.models import (
 )
 from app.providers import ffmpeg_provider as ff
 from app.services import episode_export_service as svc
+from app.services import voice_generation_service as voice_service
 
 #: 测试用画幅：满足接口约定的最小尺寸（ge=256），同时让真实 ffmpeg 编码足够快。
 WIDTH, HEIGHT, FPS = 320, 256, 8
@@ -902,6 +903,375 @@ def test_http_download_returns_real_mp4(client, deliverables, monkeypatch):
     exports = client.get(f"{prefix}/episodes/{episode_id}/exports").json()
     assert exports["export_count"] == 1
     assert exports["active_job"] is None
+
+
+# ------------------------------------------------- 缺音镜头检测 / 一键补配 / 合音预览
+
+
+def _seed_missing_voice_episode(db):
+    """一集三个镜头：第 1 镜配音齐全、第 2 镜有台词但没配音、第 3 镜无台词。"""
+    seeded = seed_episode(db, shot_count=3, duration=1)
+    for shot in seeded["shots"]:
+        add_selected_image(db, shot, project_id=seeded["project"].id)
+    add_voice(db, seeded["shots"][0], project_id=seeded["project"].id, seconds=0.4)
+    seeded["shots"][2].dialogue = ""
+    db.commit()
+    return seeded
+
+
+def test_build_manifest_lists_missing_voice_shots_with_reason(db_session, deliverables):
+    """有台词却无配音的镜头必须出现在 ``missing_voice`` 清单里，且带镜头号与原因。"""
+    seeded = _seed_missing_voice_episode(db_session)
+    manifest = svc.build_manifest(db_session, seeded["episode"])
+
+    # 缺配音**不阻断**导出（无声是作者的合法选择），因此 missing 仍为空
+    assert manifest["missing"] == []
+    assert [item["shot_index"] for item in manifest["missing_voice"]] == [2]
+    item = manifest["missing_voice"][0]
+    assert item["shot_id"] == seeded["shots"][1].id
+    assert "镜头 2" in item["reason"] and "配音" in item["reason"]
+    # 可操作提示必须指向补配，而不是只描述问题
+    assert "补配" in item["hint"]
+    # 无台词镜头绝不能被误报成缺音
+    assert all(entry["shot_index"] != 3 for entry in manifest["missing_voice"])
+    assert any("镜头 3 没有台词" in note for note in manifest["notes"])
+
+
+def test_export_notes_warn_instead_of_silently_emitting_silence(
+    db_session, deliverables
+):
+    """缺音镜头会写进成片 notes（显式提醒），而不是静默产出无声片段。"""
+    seeded = _seed_missing_voice_episode(db_session)
+    job = start_job(db_session, seeded["episode"].id)
+    svc.run_job(job.id)
+    db_session.expire_all()
+
+    export = db_session.query(EpisodeExport).order_by(EpisodeExport.version.desc()).first()
+    assert export is not None, "缺配音不应阻断导出，成片必须真实产出"
+    notes = export.notes or ""
+    assert "镜头 2" in notes and "没有可用配音" in notes
+    assert "没有人声" in notes
+    # 冻结快照里也留了清单，事后可追溯这一版哪些镜头是无声的
+    config = json.loads(export.config_json)
+    assert [item["shot_index"] for item in config["missing_voice"]] == [2]
+
+
+def test_missing_voice_shots_reports_shot_index_and_action(db_session, deliverables):
+    """配音服务给出的是可操作清单：镜头号 + 状态 + 动作，无台词镜头不算缺音。"""
+    seeded = _seed_missing_voice_episode(db_session)
+    report = voice_service.missing_voice_shots(db_session, seeded["episode"].id)
+
+    assert report["count"] == 1
+    assert [item["shot_index"] for item in report["shots"]] == [2]
+    item = report["shots"][0]
+    assert item["status"] == voice_service.MISSING_VOICE_NO_VOICE
+    assert item["action"] == voice_service.FILL_ACTION_GENERATE
+    assert "镜头 2" in item["reason"]
+    assert "一键补配" in item["hint"]
+    assert seeded["shots"][2].id in report["silent_shot_ids"]
+    assert report["fill_available"] is True
+    assert "缺配音" in report["notice"]
+
+
+def test_unselected_voice_is_reported_as_unselected_not_missing(
+    db_session, deliverables
+):
+    """有候选版本但没定稿 → unselected，补配动作是「定稿」而不是重新生成。"""
+    seeded = seed_episode(db_session, shot_count=1, duration=1)
+    add_video(db_session, seeded["shots"][0], project_id=seeded["project"].id)
+    add_voice(
+        db_session, seeded["shots"][0],
+        project_id=seeded["project"].id, seconds=0.4, selected=False,
+    )
+    report = voice_service.missing_voice_shots(db_session, seeded["episode"].id)
+    assert report["count"] == 1
+    item = report["shots"][0]
+    assert item["status"] == voice_service.MISSING_VOICE_UNSELECTED
+    assert item["action"] == voice_service.FILL_ACTION_SELECT
+    assert item["candidate_voice_id"] is not None
+    assert "还没有定稿" in item["reason"]
+
+
+def test_fill_missing_voices_creates_job_without_touching_existing_versions(
+    db_session, deliverables, monkeypatch
+):
+    """一键补配：为缺音镜头新建配音任务，历史配音版本只增不改。"""
+    enqueued: list[str] = []
+    monkeypatch.setattr(
+        "app.workers.generation_worker.enqueue", lambda job_id: enqueued.append(job_id)
+    )
+    seeded = _seed_missing_voice_episode(db_session)
+    before = db_session.query(ShotVoice).count()
+
+    result = voice_service.fill_missing_voices(db_session, seeded["episode"].id)
+
+    assert result["filled_count"] == 1
+    assert result["failed_count"] == 0
+    filled = result["filled"][0]
+    assert filled["shot_index"] == 2
+    assert filled["action"] == voice_service.FILL_ACTION_GENERATE
+    job = db_session.get(GenerationJob, filled["job_id"])
+    assert job is not None and job.target_type == "voice"
+    # 冻结快照里带上了解析出的音色（角色默认 → 全局默认）
+    assert json.loads(job.reference_override)["voice"] == filled["voice"]
+    assert filled["job_id"] in enqueued
+    # 版本只增不改：补配不删除也不覆盖任何既有配音
+    assert db_session.query(ShotVoice).count() == before
+
+
+def test_fill_missing_voices_selects_candidate_instead_of_regenerating(
+    db_session, deliverables
+):
+    """未定稿镜头补配 = 定稿现有版本，不产生新任务、不新增版本。"""
+    seeded = seed_episode(db_session, shot_count=1, duration=1)
+    add_video(db_session, seeded["shots"][0], project_id=seeded["project"].id)
+    voice = add_voice(
+        db_session, seeded["shots"][0],
+        project_id=seeded["project"].id, seconds=0.4, selected=False,
+    )
+    jobs_before = db_session.query(GenerationJob).count()
+
+    result = voice_service.fill_missing_voices(db_session, seeded["episode"].id)
+
+    assert result["filled_count"] == 1
+    assert result["filled"][0]["action"] == voice_service.FILL_ACTION_SELECT
+    assert result["filled"][0]["voice_id"] == voice.id
+    db_session.expire_all()
+    assert db_session.get(ShotVoice, voice.id).is_selected is True
+    assert db_session.query(ShotVoice).count() == 1
+    assert db_session.query(GenerationJob).count() == jobs_before
+
+
+def test_http_missing_voice_contract_and_fill_endpoint(client, deliverables, monkeypatch):
+    """接口契约：缺音清单 → 一键补配 → 清单清空，字段与中文提示都齐备。"""
+    enqueued: list[str] = []
+    monkeypatch.setattr(
+        "app.workers.generation_worker.enqueue", lambda job_id: enqueued.append(job_id)
+    )
+    db = client.isolated_db.session()
+    try:
+        seeded = _seed_missing_voice_episode(db)
+        episode_id = seeded["episode"].id
+    finally:
+        db.close()
+
+    prefix = settings.api_prefix
+    missing = client.get(f"{prefix}/episodes/{episode_id}/voices/missing")
+    assert missing.status_code == 200, missing.text
+    body = missing.json()
+    assert body["count"] == 1
+    assert body["shots"][0]["shot_index"] == 2
+    assert body["fill_url"].endswith("/voices/fill-missing")
+    assert body["fill_available"] is True
+
+    filled = client.post(f"{prefix}/episodes/{episode_id}/voices/fill-missing")
+    assert filled.status_code == 200, filled.text
+    payload = filled.json()
+    assert payload["filled_count"] == 1
+    assert payload["notice"]
+
+    # 补配后配音任务被真正入队（测试里 worker 是替身，任务停在 pending）
+    assert enqueued, "一键补配必须把配音任务真正入队，否则就是死按钮"
+    db = client.isolated_db.session()
+    try:
+        job = db.get(GenerationJob, payload["filled"][0]["job_id"])
+        assert job is not None and job.status == "pending"
+        # 再查一次清单：该镜头已在补配中，仍需提示（配音还没生成完）
+        again = client.get(f"{prefix}/episodes/{episode_id}/voices/missing")
+    finally:
+        db.close()
+    assert again.status_code == 200
+    # 已有进行中任务的镜头不会被重复建任务（服务层 409 被计入 failed）
+    retried = client.post(f"{prefix}/episodes/{episode_id}/voices/fill-missing")
+    assert retried.status_code == 409, retried.text
+    # 全部失败时必须如实说明失败原因，绝不能假称「没有缺配音的镜头」
+    detail = retried.json()["detail"]
+    assert "进行中" in detail
+    assert "可以直接导出" not in detail
+
+
+def test_export_preflight_exposes_missing_voice_list(client, deliverables):
+    """导出前体检必须返回缺配音清单（镜头号 + 原因）与一键补配入口。"""
+    db = client.isolated_db.session()
+    try:
+        seeded = _seed_missing_voice_episode(db)
+        episode_id = seeded["episode"].id
+    finally:
+        db.close()
+
+    prefix = settings.api_prefix
+    health = client.get(f"{prefix}/episodes/{episode_id}/export/preflight")
+    assert health.status_code == 200, health.text
+    body = health.json()
+    # 缺配音不是「不能导出」，但必须显式提醒
+    assert body["ready"] is True
+    assert body["missing_voice_count"] == 1
+    assert [item["shot_index"] for item in body["missing_voice"]] == [2]
+    assert "镜头 2" in body["missing_voice"][0]["reason"]
+    assert "缺配音" in body["voice_notice"]
+    assert body["missing_voice_fill"]["available"] is True
+    assert body["missing_voice_fill"]["url"].endswith("/voices/fill-missing")
+
+    # 创建任务时回执里同样带清单（不静默产出无声片段）
+    created = client.post(
+        f"{prefix}/episodes/{episode_id}/export",
+        json={"width": WIDTH, "height": HEIGHT, "fps": FPS},
+    )
+    assert created.status_code == 200, created.text
+    payload = created.json()
+    assert payload["missing_voice_count"] == 1
+    assert "镜头 2" in payload["voice_notice"]
+    assert payload["missing_voice_fill"]["available"] is True
+
+
+def test_preview_mix_args_copies_video_when_no_padding_needed():
+    """视频够长时视频流必须 ``-c:v copy``（零重编码、秒级返回）。"""
+    args = ff.preview_mix_args(
+        Path("/tmp/v.mp4"), Path("/tmp/a.wav"), Path("/tmp/o.mp4")
+    )
+    assert "-c:v" in args and args[args.index("-c:v") + 1] == "copy"
+    assert "-i" in args
+    assert any("atrim=" in part for part in args)
+    assert "libx264" not in args
+
+
+def test_preview_mix_args_pads_instead_of_truncating_voice():
+    """配音更长时必须克隆末帧拉长画面（tpad + 重编码），绝不截断台词。"""
+    args = ff.preview_mix_args(
+        Path("/tmp/v.mp4"), Path("/tmp/a.wav"), Path("/tmp/o.mp4"), pad_to=3.5
+    )
+    graph = args[args.index("-filter_complex") + 1]
+    assert "tpad=stop_mode=clone" in graph
+    assert "trim=duration=3.500" in graph
+    assert "libx264" in args
+    assert "[vout]" in graph and "[aout]" in graph
+
+
+def test_mix_preview_service_requires_video_and_voice(db_session, deliverables):
+    """缺视频或缺配音时给出可操作中文错误，而不是生成一个空预览。"""
+    seeded = seed_episode(db_session, shot_count=2, duration=1)
+    add_selected_image(db_session, seeded["shots"][0], project_id=seeded["project"].id)
+
+    with pytest.raises(HTTPException) as no_video:
+        svc.mix_preview(db_session, seeded["shots"][0].id)
+    assert no_video.value.status_code == 409
+    assert "还没有可用的分镜视频" in str(no_video.value.detail)
+
+    add_video(db_session, seeded["shots"][1], project_id=seeded["project"].id)
+    with pytest.raises(HTTPException) as no_voice:
+        svc.mix_preview(db_session, seeded["shots"][1].id)
+    assert no_voice.value.status_code == 409
+    assert "还没有可用配音" in str(no_voice.value.detail)
+    assert "补配" in str(no_voice.value.detail)
+
+
+def test_http_mix_preview_returns_real_mp4_with_real_audio(client, deliverables):
+    """合音预览接口返回可播放 MP4：真实 ffmpeg 混流，含人声与画面。"""
+    db = client.isolated_db.session()
+    try:
+        seeded = seed_episode(db, shot_count=1, duration=1)
+        add_video(db, seeded["shots"][0], project_id=seeded["project"].id)
+        voice = add_voice(
+            db, seeded["shots"][0], project_id=seeded["project"].id, seconds=0.4
+        )
+        shot_id = seeded["shots"][0].id
+    finally:
+        db.close()
+
+    prefix = settings.api_prefix
+    info = client.get(f"{prefix}/shots/{shot_id}/mix-info")
+    assert info.status_code == 200
+    assert info.json()["ready"] is True
+    assert info.json()["preview_url"].endswith(f"/shots/{shot_id}/mix-preview")
+    assert info.json()["cpu_only"] is True
+
+    preview = client.get(f"{prefix}/shots/{shot_id}/mix-preview")
+    assert preview.status_code == 200, preview.text
+    assert preview.headers["content-type"] == "video/mp4"
+    assert b"ftyp" in preview.content[:16]
+    assert preview.headers["x-mix-padded"] == "0"
+    assert preview.headers["x-mix-shot-index"] == "1"
+    assert int(preview.headers["x-mix-voice-version"]) >= 1
+
+    # 预览是临时产物：不写进 deliverables/，也不产生任何版本记录
+    db = client.isolated_db.session()
+    try:
+        assert db.query(EpisodeExport).count() == 0
+        # 配音版本原样保留（预览只读，绝不改/删素材）
+        assert db.query(ShotVoice).count() == 1
+        assert db.get(ShotVoice, voice.id).is_selected is True
+    finally:
+        db.close()
+    assert not any(Path(deliverables).rglob("*.mp4"))
+
+
+def test_http_mix_preview_requires_voice(client, deliverables):
+    """没有配音的镜头必须 409 + 可操作中文提示，绝不返回静音假预览。"""
+    db = client.isolated_db.session()
+    try:
+        seeded = seed_episode(db, shot_count=1, duration=1)
+        add_video(db, seeded["shots"][0], project_id=seeded["project"].id)
+        shot_id = seeded["shots"][0].id
+    finally:
+        db.close()
+
+    prefix = settings.api_prefix
+    info = client.get(f"{prefix}/shots/{shot_id}/mix-info").json()
+    assert info["ready"] is False
+    assert info["preview_url"] is None
+    assert "还没有可用配音" in info["notice"]
+    assert "补配" in info["notice"]
+
+    response = client.get(f"{prefix}/shots/{shot_id}/mix-preview")
+    assert response.status_code == 409
+    detail = response.json()["detail"]
+    assert "镜头 1" in detail
+    assert "配音" in detail
+    # 绝不能在拒绝时留下半成品文件
+    assert not any(Path(deliverables).rglob("*.mp4"))
+
+
+def test_http_mix_preview_pads_when_voice_longer_than_video(client, deliverables):
+    """配音长于视频时，预览被拉长且响应头如实标注（不截断台词）。"""
+    db = client.isolated_db.session()
+    try:
+        seeded = seed_episode(db, shot_count=1, duration=1)
+        add_video(db, seeded["shots"][0], project_id=seeded["project"].id, seconds=0.5)
+        add_voice(
+            db, seeded["shots"][0], project_id=seeded["project"].id, seconds=1.4
+        )
+        shot_id = seeded["shots"][0].id
+    finally:
+        db.close()
+
+    prefix = settings.api_prefix
+    response = client.get(f"{prefix}/shots/{shot_id}/mix-preview")
+    assert response.status_code == 200, response.text
+    assert response.headers["x-mix-padded"] == "1"
+    assert b"ftyp" in response.content[:16]
+
+
+def test_mix_preview_readiness_marks_missing_video(client, deliverables):
+    """没有分镜视频时按钮必须不可点，并说明原因（不留死按钮）。"""
+    db = client.isolated_db.session()
+    try:
+        seeded = seed_episode(db, shot_count=1, duration=1)
+        add_selected_image(db, seeded["shots"][0], project_id=seeded["project"].id)
+        add_voice(db, seeded["shots"][0], project_id=seeded["project"].id, seconds=0.4)
+        shot_id = seeded["shots"][0].id
+    finally:
+        db.close()
+
+    info = client.get(f"{settings.api_prefix}/shots/{shot_id}/mix-info")
+    assert info.status_code == 200
+    body = info.json()
+    assert body["ready"] is False
+    assert body["preview_url"] is None
+    assert "还没有可用的分镜视频" in body["reasons"][0]
+
+    unknown = client.get(f"{settings.api_prefix}/shots/shot_nope/mix-info")
+    assert unknown.status_code == 404
+    assert "分镜不存在" in unknown.json()["detail"]
 
 
 # ---------------------------------------------------------------------- 隔离

@@ -11,10 +11,13 @@
     * 取消 / 重试都有独立端点，重试会**新增**成片版本而不是覆盖旧版本。
 """
 
+from pathlib import Path
+
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
+from starlette.background import BackgroundTask
 
 from app.core.config import settings
 from app.database.connection import get_db
@@ -124,6 +127,45 @@ def create_export(
         bgm_volume=payload.bgm_volume,
         prefer_video=payload.prefer_video,
     )
+
+
+@router.get("/shots/{shot_id}/mix-preview")
+def mix_preview(shot_id: str, db: Session = Depends(get_db)):
+    """单镜头「视频 + 配音」合音预览：返回可直接播放的临时 MP4。
+
+    纯 CPU 混流（无模型推理，不占显存），因此可以与生成任务并行。
+    本层只做参数校验与错误码映射；素材解析与时长决策在
+    ``episode_export_service.mix_preview``，ffmpeg 细节在
+    ``providers/ffmpeg_provider.mix_voice_into_video``。
+    """
+    preview = episode_export_service.mix_preview(db, shot_id)
+    path: Path = preview["path"]
+    if not path.is_file():  # pragma: no cover - 极端竞态（临时目录被外部清理）
+        episode_export_service.release_preview(preview)
+        raise HTTPException(status_code=404, detail="合音预览文件已失效，请重新试听")
+    background = BackgroundTask(episode_export_service.release_preview, preview)
+    headers = {
+        "Cache-Control": "no-store",
+        # 预览是一次性临时产物，绝不写进 deliverables/；把客观事实放进响应头，
+        # 前端无需再发一次请求就能显示「是否因台词更长而拉长了画面」。
+        "X-Mix-Shot-Index": str(preview["shot_index"]),
+        "X-Mix-Voice-Version": str(preview["voice_version"]),
+        "X-Mix-Padded": "1" if preview["padded"] else "0",
+    }
+    return FileResponse(
+        path, media_type=preview["mime_type"],
+        filename=f"shot_{preview['shot_index']}_mix.mp4",
+        headers=headers, background=background,
+    )
+
+
+@router.get("/shots/{shot_id}/mix-info")
+def mix_preview_info(shot_id: str, db: Session = Depends(get_db)):
+    """合音预览的前置条件（能否试听、为什么不能），不生成任何文件。
+
+    供前端在渲染按钮前就给出可操作提示，避免「死按钮」。
+    """
+    return episode_export_service.mix_preview_readiness(db, shot_id)
 
 
 @router.get("/episodes/{episode_id}/exports")

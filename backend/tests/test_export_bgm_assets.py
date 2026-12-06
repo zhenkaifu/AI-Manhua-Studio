@@ -22,6 +22,7 @@ from __future__ import annotations
 import json
 import math
 import struct
+import subprocess
 import wave
 from pathlib import Path
 
@@ -540,6 +541,149 @@ def test_bgm_used_by_running_export_cannot_be_deleted(client, deliverables):
     assert deleted.status_code == 200
     assert deleted.json()["deleted"] == bgm_id
     assert not (paths.data_dir() / upload.json()["file_path"]).exists()
+
+
+# --------------------------- 6. 缺音镜头与合音预览（BGM 不得混进单镜预览）
+
+
+def _seed_voice_shot(db, *, episode_id: str = "episode_mix",
+                     project_id: str = "project_mix") -> dict:
+    """给最小集补一条真实分镜视频 + 一条配音，用于合音预览。"""
+    from app.database.models import ShotVideo, ShotVoice
+
+    seeded = seed_episode(db, episode_id=episode_id, project_id=project_id)
+    shot = db.query(Shot).filter(Shot.episode_id == episode_id).one()
+
+    video_rel = f"projects/{project_id}/videos/{shot.id}.mp4"
+    video_path = paths.data_dir() / video_rel
+    video_path.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        [ff.ffmpeg_bin(), "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+         "-f", "lavfi", "-i", f"color=c=blue:s={WIDTH}x{HEIGHT}:r={FPS}",
+         "-t", "0.5", "-pix_fmt", "yuv420p", str(video_path)],
+        check=True, capture_output=True,
+    )
+    video_asset = Asset(project_id=project_id, asset_type="shot_video",
+                        file_path=video_rel, mime_type="video/mp4")
+    db.add(video_asset)
+    db.commit()
+    video_job = GenerationJob(
+        project_id=project_id, episode_id=episode_id, shot_id=shot.id,
+        target_type="video", target_id=shot.id, prompt="motion", seed=3,
+    )
+    db.add(video_job)
+    db.commit()
+    db.add(ShotVideo(shot_id=shot.id, asset_id=video_asset.id,
+                     generation_job_id=video_job.id))
+    db.commit()
+
+    voice_rel = f"projects/{project_id}/voices/{shot.id}.wav"
+    write_wav(paths.data_dir() / voice_rel, seconds=0.6)
+    voice_asset = Asset(project_id=project_id, asset_type="shot_voice",
+                        file_path=voice_rel, mime_type="audio/wav")
+    db.add(voice_asset)
+    db.commit()
+    voice_job = GenerationJob(
+        project_id=project_id, episode_id=episode_id, shot_id=shot.id,
+        target_type="voice", target_id=shot.id, prompt="台词", seed=0,
+    )
+    db.add(voice_job)
+    db.commit()
+    db.add(ShotVoice(shot_id=shot.id, asset_id=voice_asset.id,
+                     generation_job_id=voice_job.id, version=1,
+                     text=shot.dialogue or "", voice="zh-CN-YunxiNeural",
+                     duration=0.6, is_selected=True))
+    db.commit()
+    return {"episode_id": episode_id, "project_id": project_id, "shot_id": shot.id}
+
+
+def test_preflight_lists_missing_voice_but_keeps_bgm_verdict(client, deliverables):
+    """缺配音不影响 BGM 判定，但必须同时给出缺音清单与可操作提示。"""
+    db = client.isolated_db.session()
+    try:
+        seeded = seed_episode(db, episode_id="episode_nv", project_id="project_nv")
+    finally:
+        db.close()
+
+    upload = client.post(
+        f"{PREFIX}/projects/project_nv/audio-assets",
+        files={"file": ("bgm.wav", wav_bytes(0.6), "audio/wav")},
+    )
+    assert upload.status_code == 200, upload.text
+    bgm_id = upload.json()["id"]
+
+    body = client.get(
+        f"{PREFIX}/episodes/episode_nv/export/preflight?bgm_asset_id={bgm_id}"
+    ).json()
+    assert body["bgm"]["ok"] is True
+    assert body["missing_voice_count"] == 1
+    assert body["missing_voice"][0]["shot_index"] == 1
+    assert "1 个镜头缺配音" in body["voice_notice"]
+    assert body["missing_voice_fill"]["available"] is True
+
+
+def test_export_notes_report_missing_voice_even_with_bgm(client, deliverables):
+    """带 BGM 导出时，缺配音镜头仍要在成片 notes 里被点名（BGM 不能掩盖无声）。"""
+    db = client.isolated_db.session()
+    try:
+        seeded = seed_episode(db, episode_id="episode_nv2", project_id="project_nv2")
+        episode_id = seeded["episode_id"]
+    finally:
+        db.close()
+
+    upload = client.post(
+        f"{PREFIX}/projects/project_nv2/audio-assets",
+        files={"file": ("bgm.wav", wav_bytes(0.6), "audio/wav")},
+    )
+    bgm_id = upload.json()["id"]
+
+    created = client.post(
+        f"{PREFIX}/episodes/{episode_id}/export",
+        json={"width": WIDTH, "height": HEIGHT, "fps": FPS, "bgm_asset_id": bgm_id},
+    )
+    assert created.status_code == 200, created.text
+    svc.run_job(created.json()["id"])
+
+    db = client.isolated_db.session()
+    try:
+        export = db.query(EpisodeExport).order_by(EpisodeExport.version.desc()).first()
+        assert export is not None
+        notes = export.notes or ""
+        assert "镜头 1" in notes and "没有可用配音" in notes
+        # 生成真的成片：确实有音轨（BGM），但人声缺失已被显式说明
+        info = ff.probe(deliverables / export.file_path)
+        assert info.has_video and info.has_audio
+    finally:
+        db.close()
+
+
+def test_mix_preview_excludes_bgm_and_keeps_deliverables_clean(client, deliverables):
+    """合音预览只混「分镜视频 + 配音」：不掺 BGM，也不写进 deliverables/。"""
+    db = client.isolated_db.session()
+    try:
+        seeded = _seed_voice_shot(db)
+        shot_id = seeded["shot_id"]
+    finally:
+        db.close()
+
+    info = client.get(f"{PREFIX}/shots/{shot_id}/mix-info").json()
+    assert info["ready"] is True
+    assert info["notice_about_gpu"]
+
+    preview = client.get(f"{PREFIX}/shots/{shot_id}/mix-preview")
+    assert preview.status_code == 200, preview.text
+    assert b"ftyp" in preview.content[:16]
+
+    db = client.isolated_db.session()
+    try:
+        # 预览不产生任何版本记录，也不改动既有资产
+        assert db.query(EpisodeExport).count() == 0
+        assert db.query(GenerationJob).filter(
+            GenerationJob.target_type == "export"
+        ).count() == 0
+    finally:
+        db.close()
+    assert not any(Path(deliverables).rglob("*.mp4"))
 
 
 # ------------------------------------------- 6. 重构回归：图片上传与路径防护

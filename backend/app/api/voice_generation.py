@@ -173,6 +173,31 @@ def list_episode_voices(episode_id: str, db: Session = Depends(get_db)):
     return voice_generation_service.episode_voices(db, episode_id)
 
 
+@router.get("/episodes/{episode_id}/voices/missing")
+def list_missing_voices(episode_id: str, db: Session = Depends(get_db)):
+    """导出前检查：整集**缺配音**的镜头清单（镜头号 + 原因 + 下一步）。
+
+    只读，不创建任务。``count`` 只统计会让人声缺失的镜头，无台词镜头不算缺音。
+    """
+    return voice_generation_service.missing_voice_shots(db, episode_id)
+
+
+@router.post("/episodes/{episode_id}/voices/fill-missing")
+def fill_missing_voices(episode_id: str, db: Session = Depends(get_db)):
+    """一键补配：为缺配音镜头新增配音任务 / 定稿已有版本。
+
+    接口层不做业务判断：按原因分派动作与逐镜错误都已在服务层完成，
+    这里只返回结果并映射「一镜都没能补上」的 409。
+    """
+    result = voice_generation_service.fill_missing_voices(db, episode_id)
+    if result["requested_count"] and not result["filled_count"]:
+        raise HTTPException(
+            status_code=409,
+            detail=result["notice"] or "本次没有镜头被补配，请检查配音工作台的失败原因",
+        )
+    return result
+
+
 @router.get("/voices/{voice_id}/file")
 def get_voice_file(voice_id: str, db: Session = Depends(get_db)):
     """播放/下载某个已保存的配音版本。"""

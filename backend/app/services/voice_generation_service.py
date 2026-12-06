@@ -1063,6 +1063,302 @@ def episode_voices(db: Session, episode_id: str) -> dict:
     }
 
 
+# ------------------------------------------------- 缺音镜头检测与一键补配
+
+#: 缺音原因的稳定枚举（前端据此决定按钮文案，不要解析中文串）。
+MISSING_VOICE_NO_VOICE = "no_voice"            # 一次都没配过音
+MISSING_VOICE_UNSELECTED = "unselected"        # 有候选版本但没有定稿
+MISSING_VOICE_FILE_LOST = "file_lost"          # 库里有版本但音频文件丢了
+MISSING_VOICE_UNMEASURED = "unmeasured"        # 定稿配音读不出时长
+
+#: 补配动作：直接建配音任务 / 把最新版本设为定稿 / 重新生成 / 人工听审
+FILL_ACTION_GENERATE = "generate"
+FILL_ACTION_SELECT = "select"
+FILL_ACTION_REGENERATE = "regenerate"
+FILL_ACTION_REVIEW = "review"
+
+
+def _voice_asset_path(db: Session, voice: ShotVoice) -> Path | None:
+    """配音版本对应的真实音频文件；资产缺失或文件丢失都返回 ``None``。"""
+    asset = db.get(Asset, voice.asset_id) if voice.asset_id else None
+    if asset is None or not asset.file_path:
+        return None
+    try:
+        from app.services.asset_service import safe_media_path
+
+        path = safe_media_path(data_dir(), asset.file_path)
+    except HTTPException:
+        return None
+    return path if path.is_file() else None
+
+
+def _missing_reason(status: str, *, shot_index: int, candidate_count: int) -> str:
+    """缺音原因的中文说明（含镜头号，作者能直接定位到分镜）。"""
+    if status == MISSING_VOICE_NO_VOICE:
+        return f"镜头 {shot_index} 还没有任何配音版本"
+    if status == MISSING_VOICE_UNSELECTED:
+        return (
+            f"镜头 {shot_index} 有 {candidate_count} 个配音版本但还没有定稿，"
+            "成片不知道该用哪一版"
+        )
+    if status == MISSING_VOICE_FILE_LOST:
+        return f"镜头 {shot_index} 的定稿配音音频文件已丢失，成片该镜头会没有声音"
+    return (
+        f"镜头 {shot_index} 的定稿配音读不出时长（ffprobe 未返回），"
+        "无法核对音画是否对齐"
+    )
+
+
+def _missing_hint(status: str, *, shot_index: int) -> str:
+    """可操作的中文下一步（导出前提示与补配接口共用同一句话）。"""
+    if status == MISSING_VOICE_NO_VOICE:
+        return (
+            f"镜头 {shot_index} 请点击「一键补配」或到配音工作台生成配音，"
+            "否则成片该镜头只有画面、没有人声"
+        )
+    if status == MISSING_VOICE_UNSELECTED:
+        return (
+            f"镜头 {shot_index} 请在配音工作台把满意的版本「设为最终配音」，"
+            "或直接使用「一键补配」（会自动定稿最新版本）"
+        )
+    if status == MISSING_VOICE_FILE_LOST:
+        return (
+            f"镜头 {shot_index} 请点击「一键补配」重新生成配音，"
+            "历史版本记录会保留（配音版本只增不改）"
+        )
+    return (
+        f"镜头 {shot_index} 建议重新生成配音后再导出，"
+        "或人工确认音画长度是否可接受"
+    )
+
+
+def missing_voice_shots(db: Session, episode_id: str) -> dict:
+    """导出前检查整集**缺配音**的镜头，返回明确清单（镜头号 + 原因 + 下一步）。
+
+    只读，不改任何记录。判定口径（为什么这样定义「缺音」）：
+
+    * 无台词镜头（``silent``）**不算**缺音：它本来就不需要配音；
+    * 有台词但一个版本都没有 → ``no_voice``；
+    * 有版本但没定稿 → ``unselected``：导出会用最新版兜底，但作者必须知道；
+    * 定稿版本音频文件丢失 → ``file_lost``：导出会退化成静音，必须显式提醒；
+    * 定稿版本存在但 ffprobe 读不出时长 → ``unmeasured``：不影响出声，
+      但影响「镜头时长是否够」的核对，因此单独列出。
+
+    ``count`` 只统计**会让人声缺失**的镜头（前三种），``unmeasured`` 单独计数，
+    避免把「有人声但对不齐」和「完全没声音」混为一谈。
+    """
+    episode = db.get(Episode, episode_id)
+    if not episode:
+        raise HTTPException(status_code=404, detail="剧集不存在")
+    shots = (
+        db.query(Shot).filter(Shot.episode_id == episode_id)
+        .order_by(Shot.shot_index, Shot.id).all()
+    )
+    speaker_index = _speaker_index_for_episode(db, episode)
+    shot_ids = [shot.id for shot in shots]
+    last_jobs = _batched_last_jobs(db, shot_ids)
+    items: list[dict] = []
+    silent_shot_ids: list[str] = []
+    blocking = 0
+    unmeasured = 0
+    for shot in shots:
+        _, line = split_speaker(shot.dialogue)
+        has_dialogue = bool((shot.dialogue or "").strip())
+        if not has_dialogue:
+            silent_shot_ids.append(shot.id)
+            continue
+        voices = (
+            db.query(ShotVoice).filter(ShotVoice.shot_id == shot.id)
+            .order_by(ShotVoice.created_at.desc(), ShotVoice.id.desc()).all()
+        )
+        candidate_count = len(voices)
+        selected = next((item for item in voices if item.is_selected), None)
+        current = selected or (voices[0] if voices else None)
+        if current is None:
+            status = MISSING_VOICE_NO_VOICE
+        elif selected is None:
+            status = MISSING_VOICE_UNSELECTED
+        elif _voice_asset_path(db, current) is None:
+            status = MISSING_VOICE_FILE_LOST
+        elif not current.duration:
+            status = MISSING_VOICE_UNMEASURED
+        else:
+            continue  # 已定稿且可播放、可量长：不是缺音镜头
+        if status == MISSING_VOICE_UNMEASURED:
+            unmeasured += 1
+        else:
+            blocking += 1
+        if status == MISSING_VOICE_NO_VOICE:
+            action = FILL_ACTION_GENERATE
+        elif status == MISSING_VOICE_UNSELECTED:
+            # 已有候选版本：定稿即可，不需要再花一次 TTS（也绝不覆盖历史版本）
+            action = FILL_ACTION_SELECT
+        elif status == MISSING_VOICE_FILE_LOST:
+            action = FILL_ACTION_REGENERATE
+        else:
+            action = FILL_ACTION_REVIEW
+        recommendation = resolve_shot_voice(db, shot, index=speaker_index)
+        last = last_jobs.get(shot.id)
+        items.append(
+            {
+                "shot_id": shot.id,
+                "shot_index": shot.shot_index,
+                "dialogue": shot.dialogue,
+                "default_text": line,
+                "status": status,
+                "reason": _missing_reason(
+                    status, shot_index=shot.shot_index,
+                    candidate_count=candidate_count,
+                ),
+                "hint": _missing_hint(status, shot_index=shot.shot_index),
+                "action": action,
+                # 补配要用的音色：与建任务时同一套解析（角色默认 → 全局默认），
+                # 前端「一键补配」按钮旁可以直接显示这次会用谁的声音。
+                "recommended_voice": recommendation["voice"],
+                "voice_source": recommendation["source"],
+                "character_id": recommendation["character_id"],
+                "character_name": recommendation["character_name"],
+                "candidate_count": candidate_count,
+                "candidate_voice_id": (
+                    current.id if current and status == MISSING_VOICE_UNSELECTED else None
+                ),
+                "voice_id": current.id if current else None,
+                "voice_version": current.version if current else None,
+                "active_job": (
+                    _job_out(job, db) if (job := _active_job(db, shot.id)) else None
+                ),
+                "last_job_status": last.status if last else None,
+                # 补配入口：前端不需要自己拼路由（也不能拼错成死按钮）
+                "fill_url": f"{settings.api_prefix}/episodes/{episode_id}/voices/fill-missing",
+                "voice_panel_url": f"{settings.api_prefix}/shots/{shot.id}/voices",
+            }
+        )
+    notice = None
+    if blocking:
+        notice = (
+            f"本集还有 {blocking} 个镜头缺配音（镜头 "
+            + "、".join(str(item["shot_index"]) for item in items
+                        if item["status"] != MISSING_VOICE_UNMEASURED)
+            + "）。现在导出会得到无声片段，请先补配或确认接受无声。"
+        )
+    elif unmeasured:
+        notice = (
+            f"本集有 {unmeasured} 个镜头的定稿配音读不出时长，"
+            "建议导出前人工核对音画长度"
+        )
+    return {
+        "episode_id": episode.id,
+        "episode_title": episode.title,
+        "count": blocking,
+        "unmeasured_count": unmeasured,
+        "total_shot_count": len(shots),
+        "voiced_shot_count": len(shots) - len(silent_shot_ids) - len(items),
+        "silent_shot_ids": silent_shot_ids,
+        "shots": items,
+        "notice": notice,
+        "fill_url": (
+            f"{settings.api_prefix}/episodes/{episode_id}/voices/fill-missing"
+        ),
+        "fill_available": blocking > 0,
+    }
+
+
+def fill_missing_voices(db: Session, episode_id: str) -> dict:
+    """一键补配：为缺配音的镜头**新增**配音任务或定稿已有版本。
+
+    「补配」不等于「重新配音」——按原因分派最小动作，绝不多生成一版覆盖定稿：
+
+    * ``no_voice`` / ``file_lost`` → 用推荐音色新建配音任务（版本只增不改）；
+    * ``unselected`` → 直接把最新版本设为定稿（不重复消耗 TTS，也不产生新版本）；
+    * ``silent`` / ``unmeasured`` → 不处理，并在 ``skipped`` 里说明原因。
+
+    返回 ``filled`` / ``skipped`` / ``failed`` 三组清单，接口层据此映射错误码，
+    不做任何业务判断。
+    """
+    report = missing_voice_shots(db, episode_id)
+    filled: list[dict] = []
+    skipped: list[dict] = []
+    failed: list[dict] = []
+    for item in report["shots"]:
+        action = item.get("action")
+        if action == FILL_ACTION_REVIEW:
+            skipped.append(
+                {
+                    "shot_id": item["shot_id"],
+                    "shot_index": item["shot_index"],
+                    "status": item["status"],
+                    "reason": "该镜头已有定稿配音（仅时长读不出来），补配不会重复生成，"
+                              "请人工核对音画长度或重新生成配音",
+                }
+            )
+            continue
+        try:
+            if action == FILL_ACTION_SELECT:
+                voice = select_voice(db, item["candidate_voice_id"])
+                filled.append(
+                    {
+                        "shot_id": item["shot_id"],
+                        "shot_index": item["shot_index"],
+                        "action": FILL_ACTION_SELECT,
+                        "voice_id": voice["id"],
+                        "voice_version": voice["version"],
+                        "job_id": None,
+                    }
+                )
+                continue
+            job = create_job(db, item["shot_id"], voice=item["recommended_voice"])
+            filled.append(
+                {
+                    "shot_id": item["shot_id"],
+                    "shot_index": item["shot_index"],
+                    "action": FILL_ACTION_GENERATE,
+                    "voice_id": None,
+                    "voice_version": None,
+                    "job_id": job["id"],
+                    "voice": job.get("voice"),
+                }
+            )
+        except HTTPException as exc:
+            failed.append(
+                {
+                    "shot_id": item["shot_id"],
+                    "shot_index": item["shot_index"],
+                    "reason": str(exc.detail),
+                }
+            )
+    if filled:
+        notice = (
+            f"已为 {len(filled)} 个镜头提交补配"
+            + (f"，另有 {len(skipped)} 个镜头未处理" if skipped else "")
+            + (f"，{len(failed)} 个镜头补配失败" if failed else "")
+            + "；配音完成后请重新执行导出前检查"
+        )
+    elif failed:
+        # 全部失败时绝不能假称「没有缺配音的镜头」——那样作者会以为已修好。
+        notice = (
+            f"{len(failed)} 个镜头补配失败："
+            + "；".join(str(item["reason"]) for item in failed[:3])
+        )
+    elif skipped:
+        notice = "没有需要补配的镜头"
+    else:
+        notice = "本集没有缺配音的镜头，可以直接导出"
+    return {
+        "episode_id": report["episode_id"],
+        "requested_count": report["count"] + report["unmeasured_count"],
+        "filled_count": len(filled),
+        "skipped_count": len(skipped),
+        "failed_count": len(failed),
+        "filled": filled,
+        "skipped": skipped,
+        "failed": failed,
+        "notice": notice,
+        "check_url": (
+            f"{settings.api_prefix}/episodes/{episode_id}/voices/missing"
+        ),
+    }
+
+
 def shot_timing_overview(db: Session, shot_id: str) -> dict:
     """单镜头「配音时长 ↔ 镜头时长」总览。
 

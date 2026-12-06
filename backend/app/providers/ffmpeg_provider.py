@@ -674,6 +674,99 @@ def segment_filtergraph(
     return ";".join(chains) + ";", video_label, "aout"
 
 
+# ------------------------------------------------- 单镜头「视频 + 配音」合音预览
+
+
+def preview_mix_args(
+    video: Path,
+    voice: Path,
+    output: Path,
+    *,
+    pad_to: float | None = None,
+    audio_bitrate: str = "160k",
+) -> list[str]:
+    """构造「单镜头视频 + 配音」合音预览的 ffmpeg 参数（纯函数，便于单测）。
+
+    为什么这是**纯 CPU** 操作：
+        合音只做一次音视频封装/复用，不触发任何扩散或变形模型推理，因此可以
+        与图片/视频生成任务并行执行而不争用显存——这也是验收标准里
+        「合音预览不占显存」的实现基础。
+
+    两条路径，必须显式区分（绝不静默改变画面时长）：
+
+    * ``pad_to`` 为 ``None`` 或不大于视频时长 → 画面原样，视频流 ``-c:v copy``
+      （零重编码、秒级返回）；
+    * ``pad_to`` 大于视频时长 → ``tpad=stop_mode=clone`` 克隆末帧补到目标时长。
+      此时**必须重编码**，否则容器里视频轨与配音轨长度不一致，播放器会在
+      结尾黑屏或提前静音。
+
+    配音一律 ``apad`` + ``atrim`` 到画面时长：台词比画面短就补静音，
+    台词比画面长则由 ``pad_to`` 先把画面拉长，绝不截断人声。
+    """
+    video_seconds = probe_duration(video) or 0.0
+    target = float(pad_to) if pad_to else video_seconds
+    needs_pad = target > video_seconds + 0.05
+    duration = max(0.1, target if needs_pad else video_seconds)
+    audio_chain = (
+        f"[1:a]{audio_pad_filter()},"
+        f"atrim=duration={duration:.3f},asetpts=PTS-STARTPTS[aout]"
+    )
+    if needs_pad:
+        chains = (
+            f"[0:v]tpad=stop_mode=clone:stop_duration={duration + 1:.3f},"
+            f"trim=duration={duration:.3f},setpts=PTS-STARTPTS[vout];"
+            f"{audio_chain}"
+        )
+        map_video = ["-map", "[vout]"]
+        video_codec = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+                       "-pix_fmt", "yuv420p"]
+    else:
+        chains = audio_chain
+        map_video = ["-map", "0:v"]
+        video_codec = ["-c:v", "copy"]
+    return [
+        "-i", str(video),
+        "-i", str(voice),
+        "-filter_complex", chains,
+        *map_video,
+        "-map", "[aout]",
+        *video_codec,
+        "-c:a", "aac", "-b:a", str(audio_bitrate), "-ar", "44100", "-ac", "2",
+        "-movflags", "+faststart",
+        str(output),
+    ]
+
+
+def mix_voice_into_video(
+    video: Path,
+    voice: Path,
+    output: Path,
+    *,
+    pad_to: float | None = None,
+    audio_bitrate: str = "160k",
+    timeout: float | None = None,
+) -> MediaInfo:
+    """把配音与单镜头视频合成一条预览 MP4，返回 ffprobe 的实测结果。
+
+    Provider 层只负责「调 ffmpeg + 翻译中文错误」；素材解析、路径安全与时长
+    决策都在 ``services`` 层完成，本函数不接触任何数据库模型。
+    """
+    for path, label in ((video, "分镜视频"), (voice, "配音音频")):
+        if not Path(path).is_file():
+            raise FFmpegError(f"{label}文件已丢失，无法生成合音预览，请重新生成")
+    args = preview_mix_args(
+        Path(video), Path(voice), Path(output),
+        pad_to=pad_to, audio_bitrate=audio_bitrate,
+    )
+    run(args, timeout=timeout)
+    if not Path(output).is_file():
+        raise FFmpegError("合音预览未生成文件，请重试或检查素材是否损坏")
+    info = probe(output)
+    if not info.has_video or not info.has_audio:
+        raise FFmpegError("合音预览缺少视频或音频轨，请重试")
+    return info
+
+
 __all__ = [
     "FFmpegCancelled",
     "FFmpegError",
@@ -700,6 +793,8 @@ __all__ = [
     "probe_media",
     "probe",
     "render_subtitle_png",
+    "mix_voice_into_video",
+    "preview_mix_args",
     "resolve_subtitle_font",
     "run",
     "segment_filtergraph",

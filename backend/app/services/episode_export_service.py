@@ -241,6 +241,10 @@ def build_manifest(db: Session, episode: Episode, *, prefer_video: bool = True) 
     plan: list[dict] = []
     notes: list[str] = []
     missing: list[dict] = []
+    #: 缺配音的镜头（镜头号 + 原因 + 下一步）。与 ``missing`` 语义严格区分：
+    #: ``missing`` 表示「没有画面素材，无法合成」，必须阻断；缺配音只影响人声，
+    #: 由作者决定是否接受无声，因此只提醒、不阻断，且必须显式写进成片 notes。
+    missing_voice: list[dict] = []
     video_count = image_count = voice_count = 0
 
     for shot in shots:
@@ -292,8 +296,37 @@ def build_manifest(db: Session, episode: Episode, *, prefer_video: bool = True) 
                     f"镜头 {shot.shot_index} 未选定配音版本，已使用最新版本 "
                     f"v{voice.version}"
                 )
+        elif (shot.dialogue or "").strip():
+            # 有台词却没有可用配音：这是**必须显式告知**的静音降级，
+            # 绝不能让作者拿到一份「某镜突然没人声」的成片而不知情。
+            reason = (
+                f"镜头 {shot.shot_index} 有台词但还没有可用配音"
+                if voice is None
+                else f"镜头 {shot.shot_index} 的配音音频文件已丢失"
+            )
+            hint = (
+                f"镜头 {shot.shot_index} 请先在配音工作台补配"
+                "（或调用一键补配接口），否则成片该镜头只有画面、没有人声"
+            )
+            missing_voice.append(
+                {
+                    "shot_id": shot.id,
+                    "shot_index": shot.shot_index,
+                    "dialogue": shot.dialogue,
+                    "reason": reason,
+                    "hint": hint,
+                    "voice_id": voice.id if voice else None,
+                    "voice_version": voice.version if voice else None,
+                    "file_lost": voice is not None,
+                }
+            )
+            notes.append(
+                f"镜头 {shot.shot_index} 有台词但没有可用配音，该镜头为静音；"
+                "请先在配音工作台补配后再导出（本次成片该镜头无人声）"
+            )
         else:
-            notes.append(f"镜头 {shot.shot_index} 没有可用配音，该镜头为静音")
+            # 无台词镜头本来就不需要配音，如实说明「无需配音」而不是报成缺音。
+            notes.append(f"镜头 {shot.shot_index} 没有台词，无需配音，该镜头为静音")
 
         plan.append(
             {
@@ -318,10 +351,18 @@ def build_manifest(db: Session, episode: Episode, *, prefer_video: bool = True) 
             }
         )
 
+    if missing_voice:
+        notes.append(
+            "本集还有 "
+            f"{len(missing_voice)} 个镜头缺配音（镜头 "
+            + "、".join(str(item["shot_index"]) for item in missing_voice)
+            + "），成片对应片段将没有声音；可用一键补配接口补齐后重新导出"
+        )
     return {
         "shots": plan,
         "notes": notes,
         "missing": missing,
+        "missing_voice": missing_voice,
         "total_duration": round(sum(item["segment_duration"] for item in plan), 3),
         "video_count": video_count,
         "image_count": image_count,
@@ -366,6 +407,98 @@ def _bgm_preflight(db: Session, episode: Episode, bgm_asset_id: str | None) -> d
     }
 
 
+def _missing_voice_report(db: Session, episode: Episode, manifest_missing: list[dict]) -> dict:
+    """把「清单里的缺音镜头」与配音服务的权威判定合并成一份可操作报告。
+
+    为什么两处都要看：
+        * ``build_manifest`` 只看本模块实际能不能读到配音文件（渲染真相）；
+        * ``voice_generation_service.missing_voice_shots`` 还能识别
+          「有版本但没定稿」「定稿读不出时长」这类只有配音域才知道的情况。
+
+    合并在本模块完成，避免导出服务直接依赖配音服务的内部实现细节：
+    缺音条目统一成 ``{shot_id, shot_index, reason, hint, status, action}``。
+    """
+    from app.services import voice_generation_service as voice_service
+
+    report = voice_service.missing_voice_shots(db, episode.id)
+    by_id = {item["shot_id"]: item for item in report["shots"]}
+    shots: list[dict] = []
+    seen: set[str] = set()
+    for item in manifest_missing:
+        detail = by_id.get(item["shot_id"])
+        shots.append(
+            {
+                "shot_id": item["shot_id"],
+                "shot_index": item["shot_index"],
+                "dialogue": item.get("dialogue"),
+                "status": (
+                    detail["status"] if detail
+                    else voice_service.MISSING_VOICE_FILE_LOST
+                ),
+                "reason": item["reason"],
+                "hint": item["hint"],
+                "action": (
+                    detail["action"] if detail
+                    else voice_service.FILL_ACTION_REGENERATE
+                ),
+                "recommended_voice": detail["recommended_voice"] if detail else None,
+                "voice_id": item.get("voice_id"),
+                "voice_version": item.get("voice_version"),
+                # 逐行的补配入口与配音工作台入口：前端不需要自己拼路由
+                "fill_url": f"{settings.api_prefix}/episodes/{episode.id}/voices/fill-missing",
+                "voice_panel_url": f"{settings.api_prefix}/shots/{item['shot_id']}/voices",
+            }
+        )
+        seen.add(item["shot_id"])
+    for detail in report["shots"]:
+        if detail["shot_id"] in seen:
+            continue
+        if detail["status"] == voice_service.MISSING_VOICE_UNMEASURED:
+            # 有人声、只是量不出长度：不放进「无声清单」，由 unmeasured 计数提醒
+            continue
+        shots.append(
+            {
+                "shot_id": detail["shot_id"],
+                "shot_index": detail["shot_index"],
+                "dialogue": detail.get("dialogue"),
+                "status": detail["status"],
+                "reason": detail["reason"],
+                "hint": detail["hint"],
+                "action": detail["action"],
+                "recommended_voice": detail.get("recommended_voice"),
+                "voice_id": detail.get("voice_id"),
+                "voice_version": detail.get("voice_version"),
+                "fill_url": detail.get("fill_url"),
+                "voice_panel_url": detail.get("voice_panel_url"),
+            }
+        )
+    count = sum(
+        1 for item in shots
+        if item["status"] != voice_service.MISSING_VOICE_UNMEASURED
+    )
+    notice = None
+    if count:
+        notice = (
+            f"本集还有 {count} 个镜头缺配音（镜头 "
+            + "、".join(str(item["shot_index"]) for item in shots)
+            + "）。现在导出会得到无声片段：可先点「一键补配」，或确认接受无声后继续导出。"
+        )
+    elif report["unmeasured_count"]:
+        notice = report["notice"]
+    return {
+        "count": count,
+        "unmeasured_count": report["unmeasured_count"],
+        "shots": shots,
+        "notice": notice,
+        "fill": {
+            "available": count > 0,
+            "url": f"{settings.api_prefix}/episodes/{episode.id}/voices/fill-missing",
+            "check_url": f"{settings.api_prefix}/episodes/{episode.id}/voices/missing",
+            "label": "一键补配缺配音镜头",
+        },
+    }
+
+
 def preflight(
     db: Session,
     episode_id: str,
@@ -384,6 +517,7 @@ def preflight(
     manifest = build_manifest(db, episode, prefer_video=prefer_video)
     available = _ffmpeg_status()
     bgm = _bgm_preflight(db, episode, bgm_asset_id)
+    voice_report = _missing_voice_report(db, episode, manifest["missing_voice"])
     return {
         "bgm": bgm,
         "episode_id": episode.id,
@@ -395,6 +529,14 @@ def preflight(
         "image_count": manifest["image_count"],
         "voice_count": manifest["voice_count"],
         "missing": manifest["missing"],
+        # 缺配音镜头清单：镜头号 + 原因 + 下一步 + 一键补配入口。
+        # ``ready`` 不因缺配音变 false —— 无声是作者的合法选择，
+        # 但前端必须能拿到清单做显式提醒（不静默产出无声片段）。
+        "missing_voice": voice_report["shots"],
+        "missing_voice_count": voice_report["count"],
+        "missing_voice_unmeasured_count": voice_report["unmeasured_count"],
+        "voice_notice": voice_report["notice"],
+        "missing_voice_fill": voice_report["fill"],
         "notes": manifest["notes"],
         "ffmpeg": available,
         "settings": {
@@ -404,6 +546,185 @@ def preflight(
             "subtitle_font_found": bool(ff.resolve_subtitle_font()),
         },
     }
+
+
+def mix_preview(db: Session, shot_id: str) -> dict:
+    """单镜头「视频 + 配音」合音预览：返回临时 MP4 路径与实测信息。
+
+    为什么放在 ``services``：
+        素材解析（`ShotVideo` / `ShotVoice` / `Asset`）、路径安全、时长决策都是
+        业务规则；真正的 ffmpeg 调用在 ``ffmpeg_provider.mix_voice_into_video``。
+        本函数**只读**数据库，不创建任务、不写版本、不占用显存（无模型推理）。
+
+    时长的取舍（不截断台词）：
+        * 配音不长于视频 → 画面原样复用（``-c:v copy``），人声补静音到画面末尾；
+        * 配音长于视频 → 画面克隆末帧拉长到「配音时长 + 尾停顿」，
+          与整集导出 ``VOICE_TAIL_PADDING`` 同一口径，作者听到的就是成片节奏。
+
+    临时文件落在 ``data/temp/`` 下的私有目录，由调用方（接口层）在返回响应后
+    负责删除（:func:`release_preview`），失败分支在这里就地清理，不留垃圾。
+    """
+    shot = db.get(Shot, shot_id)
+    if not shot:
+        raise HTTPException(status_code=404, detail="分镜不存在")
+    video, video_path = _latest_video(db, shot.id)
+    if video is None or video_path is None:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"镜头 {shot.shot_index} 还没有可用的分镜视频，"
+                "请先生成视频再试听合音效果"
+            ),
+        )
+    voice, voice_path, fell_back = _selected_voice(db, shot.id)
+    if (shot.dialogue or "").strip():
+        if voice is None or voice_path is None:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"镜头 {shot.shot_index} 有台词但还没有可用配音，"
+                    "无法生成合音预览；请先到配音工作台补配（或调用一键补配接口）"
+                ),
+            )
+    elif voice is None or voice_path is None:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"镜头 {shot.shot_index} 没有台词也没有配音，"
+                "合音预览需要一条可混音的音频"
+            ),
+        )
+
+    try:
+        ff.ensure_available()
+    except ff.FFmpegError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    voice_duration = float(voice.duration) if voice.duration else ff.probe_duration(voice_path)
+    if voice_duration is None:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"镜头 {shot.shot_index} 的配音读不出时长（文件可能损坏），"
+                "请重新生成配音后再试听合音"
+            ),
+        )
+    video_duration = ff.probe_duration(video_path)
+    pad_to = (
+        round(voice_duration + VOICE_TAIL_PADDING, 3)
+        if video_duration is None or voice_duration > video_duration
+        else None
+    )
+
+    workdir = ff.make_workdir(temp_dir(), prefix=f"mix_{shot.id[-8:]}_")
+    output = workdir / f"shot_{shot.shot_index}_mix.mp4"
+    try:
+        info = ff.mix_voice_into_video(
+            video_path, voice_path, output,
+            pad_to=pad_to,
+            audio_bitrate=settings.ffmpeg_audio_bitrate,
+            timeout=settings.ffmpeg_shot_timeout_seconds,
+        )
+    except ff.FFmpegCancelled as exc:  # pragma: no cover - 预览链路不支持取消
+        ff.cleanup_workdir(workdir)
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ff.FFmpegError as exc:
+        ff.cleanup_workdir(workdir)
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    notes: list[str] = []
+    if pad_to:
+        if video_duration is None:
+            notes.append(
+                f"镜头 {shot.shot_index} 的视频时长探测失败，预览按配音时长 "
+                f"{info.duration:.1f} 秒生成，请人工确认画面是否正常"
+            )
+        else:
+            notes.append(
+                f"镜头 {shot.shot_index} 配音 {voice_duration:.1f} 秒长于视频 "
+                f"{video_duration:.1f} 秒，预览已克隆末帧把画面拉长到 "
+                f"{info.duration:.1f} 秒，避免截断台词"
+            )
+    if fell_back:
+        notes.append(
+            f"镜头 {shot.shot_index} 尚未选定配音版本，本次预览使用最新版本 "
+            f"v{voice.version}"
+        )
+    return {
+        "shot_id": shot.id,
+        "shot_index": shot.shot_index,
+        "path": output,
+        "workdir": workdir,
+        "duration": info.duration,
+        "has_video": info.has_video,
+        "has_audio": info.has_audio,
+        "voice_id": voice.id,
+        "voice_version": voice.version,
+        "voice_duration": voice_duration,
+        "video_id": video.id,
+        "video_duration": video_duration,
+        "padded": bool(pad_to),
+        "notes": notes,
+        "mime_type": "video/mp4",
+    }
+
+
+def mix_preview_readiness(db: Session, shot_id: str) -> dict:
+    """合音预览的前置条件体检（纯读、不生成文件、不写库）。
+
+    前端据此决定「试听合音」按钮是否可点，并显示不能点的真实原因——
+    绝不渲染一个点了没反应的死按钮。这里只回答客观事实：
+    有没有视频、有没有可用配音、ffmpeg 是否可用。
+    """
+    shot = db.get(Shot, shot_id)
+    if not shot:
+        raise HTTPException(status_code=404, detail="分镜不存在")
+    video, video_path = _latest_video(db, shot.id)
+    voice, voice_path, fell_back = _selected_voice(db, shot.id)
+    has_dialogue = bool((shot.dialogue or "").strip())
+    reasons: list[str] = []
+    if video is None or video_path is None:
+        reasons.append(
+            f"镜头 {shot.shot_index} 还没有可用的分镜视频，请先生成视频"
+        )
+    if voice is None or voice_path is None:
+        if has_dialogue:
+            reasons.append(
+                f"镜头 {shot.shot_index} 有台词但还没有可用配音，"
+                "请先补配（或调用一键补配接口）"
+            )
+        else:
+            reasons.append(
+                f"镜头 {shot.shot_index} 没有台词也没有配音，"
+                "没有可混音的音频"
+            )
+    status = _ffmpeg_status()
+    if not status["available"]:
+        reasons.append(f"FFmpeg 不可用：{status['detail']}")
+    url = f"{settings.api_prefix}/shots/{shot.id}/mix-preview"
+    return {
+        "shot_id": shot.id,
+        "shot_index": shot.shot_index,
+        "has_dialogue": has_dialogue,
+        "ready": not reasons,
+        "preview_url": url if not reasons else None,
+        "reasons": reasons,
+        "notice": reasons[0] if reasons else None,
+        "video_id": video.id if video else None,
+        "video_duration": ff.probe_duration(video_path) if video_path else None,
+        "voice_id": voice.id if voice else None,
+        "voice_version": voice.version if voice else None,
+        "voice_duration": float(voice.duration) if (voice and voice.duration) else None,
+        "voice_fell_back": fell_back,
+        "fill_url": f"{settings.api_prefix}/episodes/{shot.episode_id}/voices/fill-missing",
+        "cpu_only": True,
+        "notice_about_gpu": "合音预览只做本地音视频混流，不调用任何生成模型，不占用显存",
+    }
+
+
+def release_preview(preview: dict) -> None:
+    """删除合音预览的临时目录（接口层在响应发完之后调用，失败静默）。"""
+    ff.cleanup_workdir(preview.get("workdir"))
 
 
 def _ffmpeg_status() -> dict:
@@ -430,6 +751,9 @@ def _snapshot(manifest: dict, options: dict) -> str:
             # EpisodeExport.notes 会丢掉「某镜没有视频、用定稿图定格」这类关键信息，
             # 用户事后无法核对成片里那一镜究竟用了什么素材。
             "manifest_notes": list(manifest.get("notes") or []),
+            # 缺配音镜头清单也必须冻结：成片交付后作者仍要能查到
+            # 「这一版里哪几个镜头是无声的、为什么」，而不是靠回忆。
+            "missing_voice": list(manifest.get("missing_voice") or []),
         },
         ensure_ascii=False,
     )
@@ -568,11 +892,31 @@ def create_job(
     from app.workers import generation_worker
 
     generation_worker.enqueue(job.id)
+    missing_voice = manifest["missing_voice"]
     return {
         **_export_job_out(db, job),
         "notes": manifest["notes"],
         "planned_duration": manifest["total_duration"],
         "shot_count": len(manifest["shots"]),
+        # 无声是合法选择，但**绝不静默**：任务回执里直接带上清单与补配入口，
+        # 前端可以在进度面板顶部常驻显示「本片 N 个镜头无人声」。
+        "missing_voice": missing_voice,
+        "missing_voice_count": len(missing_voice),
+        "voice_notice": (
+            (
+                f"本片有 {len(missing_voice)} 个镜头缺配音（镜头 "
+                + "、".join(str(item["shot_index"]) for item in missing_voice)
+                + "），成片对应片段将没有声音；可先停止本任务，补配后重新导出"
+            )
+            if missing_voice
+            else None
+        ),
+        "missing_voice_fill": {
+            "available": bool(missing_voice),
+            "url": f"{settings.api_prefix}/episodes/{episode.id}/voices/fill-missing",
+            "check_url": f"{settings.api_prefix}/episodes/{episode.id}/voices/missing",
+            "label": "一键补配缺配音镜头",
+        },
     }
 
 
@@ -800,6 +1144,24 @@ def _update_progress(
     )
     current.progress_message = str(message)[:255]
     db.commit()
+
+
+def _silent_specs(specs: list[dict]) -> list[dict]:
+    """从冻结快照里找出「有台词但没有可用配音文件」的镜头（纯函数）。
+
+    判定与渲染保持一致：只有 ``voice_rel_path`` 存在**且文件仍在**才算有声。
+    无台词镜头不算缺音（它本来就不需要配音），绝不误报。
+    """
+    silent: list[dict] = []
+    for spec in specs:
+        if not (spec.get("dialogue") or "").strip():
+            continue
+        relative = spec.get("voice_rel_path")
+        if relative and (data_dir() / str(relative)).is_file():
+            continue
+        silent.append({"shot_id": spec.get("shot_id"),
+                       "shot_index": spec.get("shot_index")})
+    return silent
 
 
 def _segment_args(
@@ -1186,6 +1548,17 @@ def run_job(job_id: str) -> None:
         # 以任务快照里冻结的素材降级说明为起点（创建任务时体检的结论），
         # 再叠加本次实际运行中发现的问题；旧任务快照没有该字段时按空处理。
         notes: list[str] = [str(item) for item in (config.get("manifest_notes") or [])]
+        # 再以**冻结快照**复核「哪些片段最终无人声」：快照不可变，因此这里
+        # 得到的就是这一版成片的客观事实（排队期间补配的配音不会进入本快照）。
+        # 逐镜清单写进成片 notes，让交付物自己解释得清，而不是事后翻快照。
+        silent_specs = _silent_specs(specs)
+        if silent_specs:
+            notes.append(
+                "本片有 "
+                f"{len(silent_specs)} 个镜头没有可用配音（镜头 "
+                + "、".join(str(item["shot_index"]) for item in silent_specs)
+                + "），对应片段没有人声；补配后重新导出即可消除本提醒"
+            )
         subtitle_mode = str(config.get("subtitle_mode") or "burned")
         font = ff.resolve_subtitle_font()
         burned = subtitle_mode == "burned"
@@ -1309,7 +1682,10 @@ __all__ = [
     "get_job",
     "get_job_out",
     "list_exports",
+    "mix_preview",
+    "mix_preview_readiness",
     "preflight",
+    "release_preview",
     "resolve_bgm_asset",
     "retry_job",
     "run_job",
