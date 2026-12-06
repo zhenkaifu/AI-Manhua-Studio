@@ -291,4 +291,53 @@ export const api = {
   readiness: (eid) => req(`/episodes/${eid}/readiness`),
   productionPackage: (eid) => req(`/episodes/${eid}/production-package`),
   productionPackageUrl: (eid) => `${API}/episodes/${eid}/production-package/download`,
+
+  // Profiles & Preflight（T4 · 算力档位与启动前环境体检）
+  //   /profiles  → {profiles[], default_profile, configured_profile, profile_configuration_valid}
+  //   /preflight → {profile_id, profile_label, overall_status, ready, checked_at,
+  //                 profile_summary, checks[], counts{ok, warn, error}}
+  profiles: () => req("/profiles"),
+  preflight: (profileId = "", checkLlmNetwork = true) => {
+    const params = new URLSearchParams();
+    if (profileId) params.set("profile_id", profileId);
+    params.set("check_llm_network", checkLlmNetwork ? "true" : "false");
+    return req(`/preflight?${params.toString()}`);
+  },
+
+  // Autopilot（T7/T8 · 小说直出一键制作全自动编排）
+  startAutopilot: (data) => json("POST", "/autopilot/start", data),
+  uploadAutopilot: (file, fields = {}) => {
+    const fd = new FormData();
+    fd.append("file", file);
+    for (const key of [
+      "project_name",
+      "novel_name",
+      "project_id",
+      "episode_id",
+      "visual_style",
+      "profile_id",
+    ]) {
+      const value = fields?.[key];
+      if (value !== undefined && value !== null && String(value).trim() !== "") {
+        fd.append(key, String(value));
+      }
+    }
+    return req("/autopilot/upload", { method: "POST", body: fd });
+  },
+  listAutopilotRuns: ({ projectId = "", status = "", limit = 50 } = {}) => {
+    const params = new URLSearchParams();
+    if (projectId) params.set("project_id", projectId);
+    if (status) params.set("status", status);
+    if (limit) params.set("limit", String(limit));
+    const qs = params.toString();
+    return req(`/autopilot/runs${qs ? `?${qs}` : ""}`);
+  },
+  getAutopilotRun: (runId) => req(`/autopilot/runs/${runId}`),
+  cancelAutopilotRun: (runId) =>
+    req(`/autopilot/runs/${runId}/cancel`, { method: "POST" }),
+  resumeAutopilotRun: (runId) =>
+    req(`/autopilot/runs/${runId}/resume`, { method: "POST" }),
+  startNextEpisodeAutopilot: (projectId, data = {}) =>
+    json("POST", `/projects/${projectId}/autopilot/next-episode`, data),
+  isAutopilotActive: (run) => !!run && ["pending", "running"].includes(run.status),
 };
