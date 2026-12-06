@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from fastapi import HTTPException
 from sqlalchemy.orm import Session
 
+from app.core.profiles import freeze_profile_snapshot
 from app.database.models import (
     Asset,
     Episode,
@@ -165,13 +166,93 @@ def _final_voice(db: Session, shot_id: str) -> ShotVoice | None:
     )
 
 
-def video_profile(steps: int | None = None) -> dict:
+def video_profile(
+    steps: int | None = None,
+    *,
+    profile_id: str | None = None,
+    overrides: dict | None = None,
+) -> dict:
     """解析本次生效的视频模型档案并校验自身兼容性。模型名 / 工作流模板 /
     编码器 / 调度器 / 采样器 / 步数全部来自配置，业务代码里没有写死的模型。
     配置写错时**建任务阶段**就报可操作中文错误，而不是排队到 worker 才失败。
+
+    两种来源，语义互斥且都不做静默降级：
+
+    * ``profile_id``：从成套「算力/模型 Profile」解析（``local_dev`` /
+      ``cloud_hq``）。此时模型 / 步数 / 采样器**全部来自该档位**，
+      ``settings.VIDEO_MODEL_*`` 与 ``.env`` 残留不再参与，避免「切了云端档
+      却还带着本地 LTX 权重」的静默降级；未知档位名直接中文 400。
+    * 既不传 ``profile_id`` 也不传 ``overrides``：保持历史行为
+      （``resolve_video_profile`` 按当前配置解析），``local_dev`` 链路零变化。
     """
-    profile = workflow_service.resolve_video_profile(
-        {"steps": steps} if steps is not None else None
+    if profile_id is not None:
+        snapshot = freeze_profile_snapshot(profile_id)
+        # 快照里的 ``video_model_profile`` 是 JSON 友好的 list 形态，
+        # 运行期恢复成 tuple，与 ``VIDEO_MODEL_CATALOG`` 里的档案同形。
+        profile = _restore_video_profile(snapshot["video_model_profile"])
+    else:
+        resolve_overrides = dict(overrides or {})
+        if steps is not None:
+            resolve_overrides["steps"] = steps
+        profile = workflow_service.resolve_video_profile(resolve_overrides or None)
+    issues = workflow_service.video_compatibility_issues(profile)
+    if issues:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "视频模型配置不兼容：" + "；".join(issues) + "。"
+                "请修正 VIDEO_MODEL_* 配置后重试（不会降级到其它模型）"
+            ),
+        )
+    return profile
+
+
+def _restore_video_profile(frozen: dict) -> dict:
+    """把任务快照里的视频模型档案复原成运行期形态（list → tuple）。
+
+    残缺快照在提交前就报中文错误，绝不让执行链以英文 ``KeyError`` 收场。
+    """
+    if not isinstance(frozen, dict) or not frozen.get("model_id"):
+        raise HTTPException(
+            status_code=400,
+            detail="算力/模型 Profile 缺少冻结的视频模型档案，无法确定模型与参数；"
+            "请重新创建生成任务（新任务会重新冻结完整档案）",
+        )
+    profile = dict(frozen)
+    for key in ("fps_range", "size_range", "supported_samplers"):
+        if isinstance(profile.get(key), list):
+            profile[key] = tuple(profile[key])
+    issues = workflow_service.video_profile_field_issues(profile)
+    if issues:
+        raise HTTPException(
+            status_code=400,
+            detail="算力/模型 Profile 冻结的视频模型档案不完整：" + "；".join(issues)
+            + "。请重新创建生成任务（新任务会重新冻结完整档案）",
+        )
+    return profile
+
+
+def _profile_from_frozen(snapshot: dict, *, steps: int) -> dict:
+    """按冻结的档位快照重建可执行档案，并把本次实际步数写进档案。
+
+    只从 ``snapshot["video_model_profile"]`` 经 :func:`_restore_video_profile`
+    提取冻结字段重建档案，绝不回读全局 ``settings.VIDEO_MODEL_*`` 或 ``.env``
+    残留：排队期/建任务期改全局配置都不会影响本次任务；同时按本次实际步数
+    刷新 ``model_version`` 并执行兼容性校验，避免「快照自称 20 步、实际跑 8 步」。
+    """
+    frozen = snapshot.get("video_model_profile") if isinstance(snapshot, dict) else None
+    profile = _restore_video_profile(frozen)
+    profile["steps"] = steps
+    optional_assets = "".join(
+        f"+{key}={profile[key]}"
+        for key in ("vae_name", "clip_vision_name")
+        if profile.get(key)
+    )
+    profile["model_version"] = (
+        f"{profile['model_id']}/{profile['architecture']}:{profile['model_name']}"
+        f"@{profile['clip_name']}+{profile['clip_type']}"
+        f"{optional_assets}"
+        f"|{profile['workflow_template']}|{profile['sampler']}|{profile['steps']}step"
     )
     issues = workflow_service.video_compatibility_issues(profile)
     if issues:
@@ -306,7 +387,7 @@ def resolve_video_duration(
 def create_job(
     db: Session, shot_id: str, motion_prompt: str, negative_prompt: str,
     seed: int | None, width: int, height: int, duration: float | None, fps: int,
-    steps: int,
+    steps: int, profile_id: str | None = None,
 ) -> dict:
     shot = get_shot(db, shot_id)
     episode = db.get(Episode, shot.episode_id)
@@ -328,9 +409,20 @@ def create_job(
     # 缺失 / 读不出配音时长时这里会给出显式中文原因（或在毫无依据时 409），
     # 绝不静默沿用默认值。
     final_voice = _final_voice(db, shot_id)
-    # 模型档案全部来自配置：不兼容（架构/模板/编码器 type/采样器/步长）在这里报错；
-    # 参数超出模型能力时报中文错误，绝不静默截断步数或改分辨率。
-    profile = video_profile(steps)
+    # 模型档案全部来自配置或**建任务时冻结的成套档位**：不兼容（架构/模板/编码器
+    # type/采样器/步长）在这里报错；参数超出模型能力时报中文错误，绝不静默截断
+    # 步数或改分辨率。指定 ``profile_id`` 时档位说了算（含步数），未指定则沿用
+    # 历史的「配置 + 入参步数」路径，local_dev 默认行为零变化。
+    profile_snapshot = (
+        freeze_profile_snapshot(profile_id) if profile_id is not None else None
+    )
+    if profile_snapshot is None:
+        profile = video_profile(steps)
+    else:
+        # 成套档位解析出的档案**完全自描述**（权重 / 编码器 / 采样器 / 模板 / 步数），
+        # 因此这里只需按档位重建档案，并把「本次实际步数」一并写进档案：
+        # 快照里的 model_version 必须与实际送进 Provider 的步数一致，不能报 20 步跑 8 步。
+        profile = _profile_from_frozen(profile_snapshot, steps=steps)
     param_issues = workflow_service.video_parameter_issues(
         profile, steps=steps, fps=fps, width=width, height=height
     )
@@ -368,6 +460,24 @@ def create_job(
         "video_model_version": profile["model_version"],
         "video_model_profile": workflow_service.video_profile_snapshot(profile),
     }
+    if profile_snapshot is not None:
+        # 成套档位快照整份冻结：档位名 + 图像/视频/交付规格一次写死，
+        # worker 只认这里，不再回读全局 Profile 或环境变量。
+        frozen = dict(profile_snapshot)
+        # 快照里的视频档案必须与**本次实际执行**的档案逐字一致（含实际步数），
+        # 否则 worker 复原出的步数会与 job.steps / Provider 收到的参数不符。
+        frozen["video_model_profile"] = workflow_service.video_profile_snapshot(profile)
+        declared_steps = frozen.get("video_steps")
+        if declared_steps is not None and declared_steps != profile["steps"]:
+            # 请求步数覆盖档位默认值：显式记录，绝不「报 20 步却跑 8 步」
+            frozen["video_steps_declared"] = declared_steps
+            config["video_steps_notice"] = (
+                f"本次按请求 {profile['steps']} 步执行，覆盖档位 {frozen['name']} 默认的 "
+                f"{declared_steps} 步；两者都保留在任务快照里（不静默截断也不静默改档）"
+            )
+        frozen["video_steps"] = profile["steps"]
+        config["profile_id"] = frozen["name"]
+        config["profile_snapshot"] = frozen
     job = GenerationJob(
         project_id=episode.project_id, episode_id=episode.id, shot_id=shot.id,
         target_type="video", target_id=shot.id, progress_message="等待视频生成",
@@ -411,10 +521,53 @@ def create_job(
         "video_model_label": profile["label"],
         "video_model_version": profile["model_version"],
         "video_workflow_template": profile["workflow_template"],
+        # 冻结的成套档位摘要（未指定档位时为 None）：前端据此显示「这条任务用的是
+        # 哪一档、几步」，并与「排队期改全局 Profile 不会漂移」的事实对齐。
+        "profile": (
+            {
+                "id": config["profile_snapshot"]["name"],
+                "label": config["profile_snapshot"].get("label"),
+                "video_steps": config["profile_snapshot"].get("video_steps"),
+                "video_model_id": config["video_model_id"],
+                "video_steps_notice": config.get("video_steps_notice"),
+            }
+            if "profile_snapshot" in config else None
+        ),
     }
 
 
+def _validate_batch_profile_params(params: dict) -> None:
+    """整集批量建任务前，用冻结档位一次性校验本次请求的全部参数。
+
+    单镜头接口靠 ``create_job`` 的校验抛 400；批量接口若不做这件事，
+    每个镜头的 400 都会被 skip 计数吞掉，作者只会看到「全部跳过」的 200。
+    """
+    profile_id = params.get("profile_id")
+    if profile_id is None:
+        return
+    snapshot = freeze_profile_snapshot(profile_id)
+    probe_keys = ("steps", "fps", "width", "height")
+    if not all(params.get(key) is not None for key in probe_keys):
+        # 参数不完整时交给单镜头接口报它自己的中文错误，这里不重复判。
+        return
+    profile = _profile_from_frozen(snapshot, steps=params["steps"])
+    issues = workflow_service.video_parameter_issues(
+        profile, steps=params["steps"], fps=params["fps"],
+        width=params["width"], height=params["height"],
+    )
+    if issues:
+        raise HTTPException(
+            status_code=400,
+            detail="视频参数与模型能力不匹配：" + "；".join(issues)
+            + "。请调整参数后重试（不会自动截断成别的值）",
+        )
+
+
 def create_jobs_for_episode(db: Session, episode_id: str, **params) -> dict:
+    # 非法档位 / 越界参数必须先整体拦一次：否则每个镜头都会抛 400 被下方
+    # ``except HTTPException`` 记成 skipped，对外返回 200「全部跳过」——
+    # 把参数错误静默降级成正常响应。
+    _validate_batch_profile_params(params)
     shots = db.query(Shot).filter(Shot.episode_id == episode_id).order_by(Shot.shot_index).all()
     if not shots:
         raise HTTPException(status_code=404, detail="该集还没有分镜")
@@ -599,7 +752,7 @@ def _frozen_frame_plan(config: dict) -> tuple[int, int, float]:
             "请重新生成视频任务（新任务会记录定稿配音的实测时长）"
         )
     frozen = float(frozen)
-    if abs(actual - frozen) > 1.0 / fps:
+    if abs(actual - frozen) > 1.0 / fps + 1e-6:
         raise RuntimeError(
             f"视频任务快照自相矛盾：{frozen:.2f} 秒无法用 {frames} 帧 / {fps} fps "
             f"（实际 {actual:.2f} 秒）表达；请重新生成视频任务以重建时长快照"
@@ -612,7 +765,17 @@ def _frozen_video_profile(config: dict, generation_model: str | None = None) -> 
     可能没有该字段；此时仅当当前配置的模型名与任务冻结的 ``generation_model``
     一致才允许续跑，否则报可操作中文错误——绝不因为缺字段就换模型出片。
     """
-    frozen = config.get("video_model_profile")
+    # 优先读成套档位快照里的视频档案：新建任务会把档位与实际步数一起冻结在
+    # ``profile_snapshot`` 里，其 ``video_model_profile`` 与顶层键同源但更权威
+    # （例如档位步数被显式覆盖时，摘要与本次真实步数一致）。
+    snapshot = config.get("profile_snapshot")
+    frozen = (
+        snapshot.get("video_model_profile")
+        if isinstance(snapshot, dict) and isinstance(snapshot.get("video_model_profile"), dict)
+        else None
+    )
+    if not (isinstance(frozen, dict) and frozen.get("model_id")):
+        frozen = config.get("video_model_profile")
     if isinstance(frozen, dict) and frozen.get("model_id"):
         profile = dict(frozen)
         # 快照里是 list（JSON），运行期恢复成 tuple 以便与目录定义同形
