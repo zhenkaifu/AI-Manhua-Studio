@@ -1,4 +1,5 @@
 import asyncio
+import json
 
 from app.providers.comfyui_provider import ComfyUIProvider
 from app.services import image_generation_service
@@ -7,6 +8,11 @@ _queue: asyncio.Queue[str] | None = None
 _task: asyncio.Task | None = None
 _loop_owner: asyncio.AbstractEventLoop | None = None
 _provider = ComfyUIProvider()
+
+#: 独立于串行 ``_queue`` 的全自动编排（Autopilot）协程表：run_id -> asyncio.Task。
+#: Autopilot 在这里并发编排、把子 GenerationJob 投递到 ``_queue`` 并异步等待终态；
+#: 因为完全不占用 ``_queue`` 槽位，派发并等待子任务时绝不会死锁。
+_autopilot_tasks: dict[str, asyncio.Task] = {}
 
 #: 配音任务不经过 ComfyUI：Provider 由 services 层按 ``TTS_PROVIDER`` 现取，
 #: 因此队列空闲时也不能因为「有配音任务」而去拉起 / 关闭 ComfyUI 进程。
@@ -22,6 +28,77 @@ _LOCAL_ONLY_TARGET_TYPES = (_VOICE_TARGET_TYPE, _EXPORT_TARGET_TYPE)
 def enqueue(job_id: str) -> None:
     if _queue is not None and _loop_owner is not None and not _loop_owner.is_closed():
         _loop_owner.call_soon_threadsafe(_queue.put_nowait, job_id)
+
+
+async def _run_autopilot_task(run_id: str) -> None:
+    """独立 Task 通道中执行单条 AutopilotRun 编排协程。"""
+    current = asyncio.current_task()
+    try:
+        from app.services import autopilot_service
+
+        await autopilot_service.run_autopilot(run_id)
+    except asyncio.CancelledError:
+        # 服务优雅停机或用户取消：DB 状态由 autopilot_service 自身语义维护
+        raise
+    except Exception as e:
+        print(f"[generation_worker] autopilot {run_id} 未捕获异常: {e}")
+    finally:
+        if _autopilot_tasks.get(run_id) is current:
+            _autopilot_tasks.pop(run_id, None)
+
+
+def _spawn_autopilot_task(run_id: str) -> asyncio.Task:
+    existing = _autopilot_tasks.get(run_id)
+    if existing is not None and not existing.done():
+        return existing
+    task = asyncio.create_task(_run_autopilot_task(run_id), name=f"autopilot:{run_id}")
+    _autopilot_tasks[run_id] = task
+    return task
+
+
+def _cancel_autopilot_in_loop(run_id: str) -> bool:
+    task = _autopilot_tasks.get(run_id)
+    if task is not None and not task.done():
+        task.cancel()
+        return True
+    return False
+
+
+def enqueue_autopilot(run_id: str) -> bool:
+    """将 AutopilotRun 投递到独立 asyncio.Task 通道（绝不进入串行 _queue，线程安全）。"""
+    if _loop_owner is None or _loop_owner.is_closed():
+        return False
+    try:
+        running_loop = asyncio.get_running_loop()
+    except RuntimeError:
+        running_loop = None
+    if running_loop is _loop_owner:
+        _spawn_autopilot_task(run_id)
+    else:
+        _loop_owner.call_soon_threadsafe(_spawn_autopilot_task, run_id)
+    return True
+
+
+def cancel_autopilot(run_id: str) -> bool:
+    """取消独立通道中正在运行的指定 AutopilotRun（线程安全）。"""
+    if _loop_owner is None or _loop_owner.is_closed():
+        return False
+    try:
+        running_loop = asyncio.get_running_loop()
+    except RuntimeError:
+        running_loop = None
+    if running_loop is _loop_owner:
+        return _cancel_autopilot_in_loop(run_id)
+    task = _autopilot_tasks.get(run_id)
+    if task is None or task.done():
+        return False
+    _loop_owner.call_soon_threadsafe(_cancel_autopilot_in_loop, run_id)
+    return True
+
+
+def active_autopilot_ids() -> list[str]:
+    """返回当前在独立 Task 通道中尚未结束的 AutopilotRun ID 列表。"""
+    return [run_id for run_id, task in _autopilot_tasks.items() if not task.done()]
 
 
 async def available_models() -> dict:
@@ -103,15 +180,33 @@ async def _loop() -> None:
             await _stop_comfyui_if_idle()
 
 
+def _reset_interrupted_autopilot_steps(steps_json: str | None) -> str:
+    """服务重启恢复时，保留已 completed 的步骤，将中断在 running 的步骤复位为 pending。"""
+    try:
+        steps = json.loads(steps_json or "[]")
+    except (TypeError, ValueError):
+        return steps_json or "[]"
+    if not isinstance(steps, list):
+        return steps_json or "[]"
+    changed = False
+    for step in steps:
+        if isinstance(step, dict) and step.get("status") == "running":
+            step["status"] = "pending"
+            changed = True
+    return json.dumps(steps, ensure_ascii=False) if changed else (steps_json or "[]")
+
+
 def start() -> None:
-    """FastAPI 启动时调用：创建队列并恢复未完成的任务。"""
+    """FastAPI 启动时调用：创建队列并恢复未完成的子任务与 Autopilot 编排。"""
     global _queue, _task, _loop_owner
     _queue = asyncio.Queue()
     _loop_owner = asyncio.get_running_loop()
+    _autopilot_tasks.clear()
 
     from app.database.connection import SessionLocal
-    from app.database.models import GenerationJob
+    from app.database.models import AutopilotRun, GenerationJob
 
+    recovered_autopilots: list[str] = []
     db = SessionLocal()
     try:
         stuck = (
@@ -125,21 +220,44 @@ def start() -> None:
                  "progress_message": "服务重启后重新排队"}
             )
             _queue.put_nowait(job_id)
+
+        interrupted_runs = (
+            db.query(AutopilotRun)
+            .filter(AutopilotRun.status.in_(["pending", "running"]))
+            .order_by(AutopilotRun.created_at.asc(), AutopilotRun.id.asc())
+            .all()
+        )
+        for run in interrupted_runs:
+            run.status = "pending"
+            run.steps_json = _reset_interrupted_autopilot_steps(run.steps_json)
+            recovered_autopilots.append(run.id)
+
         db.commit()
         if stuck:
             print(f"[generation_worker] 恢复 {len(stuck)} 个未完成任务")
+        if recovered_autopilots:
+            print(f"[generation_worker] 恢复 {len(recovered_autopilots)} 个未完成 Autopilot 编排")
     finally:
         db.close()
 
     _task = asyncio.create_task(_loop())
+    for run_id in recovered_autopilots:
+        _spawn_autopilot_task(run_id)
 
 
 async def stop() -> None:
-    """FastAPI 关闭时等待 worker 结束并关闭它启动的 ComfyUI。"""
+    """FastAPI 关闭时等待 Autopilot 协程与串行 worker 结束并关闭 ComfyUI。"""
     global _queue, _task, _loop_owner
     task = _task
     _task = None
+    autopilot_tasks = list(_autopilot_tasks.values())
+    _autopilot_tasks.clear()
     try:
+        for ap_task in autopilot_tasks:
+            if not ap_task.done():
+                ap_task.cancel()
+        if autopilot_tasks:
+            await asyncio.gather(*autopilot_tasks, return_exceptions=True)
         if task is not None:
             task.cancel()
             try:

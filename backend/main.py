@@ -12,6 +12,7 @@ from ai import generate_episode
 from schemas import Episode
 from app.api import (
     assets,
+    autopilot,
     characters,
     episode_export,
     episodes,
@@ -114,6 +115,8 @@ for router in (
     voice_generation.router,
     episode_export.router,
     production.router,
+    # 「小说直出」全自动编排器（Autopilot）：独立 asyncio Task 通道 + 断点续跑
+    autopilot.router,
     # 启动前环境体检（Preflight Doctor）与算力/模型 Profile 清单：
     # 只读诊断接口，不写库、不改配置，供启动页与设置页共用。
     preflight.router,
