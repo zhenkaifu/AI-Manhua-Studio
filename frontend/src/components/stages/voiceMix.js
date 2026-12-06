@@ -198,3 +198,392 @@ export function seconds(value) {
   if (Number.isNaN(n)) return "—";
   return String(Number(n.toFixed(2)));
 }
+
+// -------------------------------------------------- T9：时间轴、返工与重合片纯函数
+
+/** 显式降级枚举 → 徽章视图（与 backend episode_export_service.DEGRADATION_LABELS 严格对齐）。 */
+export const TIMELINE_DEGRADATIONS = {
+  still_image_fallback: {
+    label: "定稿图定格",
+    detail: "定稿图定格（该镜还没有分镜视频）",
+    tone: "warn",
+  },
+  silent_missing_voice: {
+    label: "缺配音（静音）",
+    detail: "无人声（有台词但缺可用配音）",
+    tone: "danger",
+  },
+  silent_no_dialogue: {
+    label: "无台词静音",
+    detail: "无台词（剧本未写台词，本来无需配音）",
+    tone: "muted",
+  },
+  voice_unselected_fallback: {
+    label: "未定稿配音兜底",
+    detail: "未选定稿，使用最新配音版本",
+    tone: "warn",
+  },
+  voice_extended_duration: {
+    label: "配音拉长镜头",
+    detail: "镜头已拉长以容纳超长台词",
+    tone: "info",
+  },
+};
+
+/** 单个降级标签翻译：未知枚举也保留后端原文或枚举名，绝不渲染空白。 */
+export function degradationBadge(tag, backendLabel = "") {
+  const key = String(tag || "").trim();
+  const known = TIMELINE_DEGRADATIONS[key];
+  if (known) {
+    return {
+      key,
+      label: known.label,
+      detail: backendLabel || known.detail,
+      tone: known.tone,
+    };
+  }
+  const fallback = String(backendLabel || key || "未知降级");
+  return {
+    key: key || "unknown",
+    label: fallback,
+    detail: fallback,
+    tone: "warn",
+  };
+}
+
+/** 相对最新成片的改动字段（对应 backend _CHANGE_KEYS）。 */
+export const CHANGED_FIELD_LABELS = {
+  asset_id: "画面素材",
+  shot_video_id: "分镜视频",
+  voice_id: "配音版本",
+  voice_version: "配音版本",
+  segment_duration: "镜头时长",
+  subtitle: "台词字幕",
+};
+
+/** 把 changed_fields 转为去重后的中文标签数组；未知字段保留原文。 */
+export function formatChangedFields(fields) {
+  if (!Array.isArray(fields) || fields.length === 0) return [];
+  const seen = new Set();
+  const out = [];
+  for (const field of fields) {
+    if (!field) continue;
+    const key = String(field);
+    const label = CHANGED_FIELD_LABELS[key] || key;
+    if (!seen.has(label)) {
+      seen.add(label);
+      out.push(label);
+    }
+  }
+  return out;
+}
+
+/** 单镜返工动作顺序与中文名（与 backend REWORK_ACTIONS 严格一致）。 */
+export const REWORK_ACTION_ORDER = ["image", "video", "voice", "duration"];
+
+export const REWORK_ACTION_LABELS = {
+  image: "重新生成定稿图",
+  video: "重新生成分镜视频",
+  voice: "重新配音",
+  duration: "改镜头时长",
+};
+
+/** 秒数 → ``MM:SS.d`` 时间码；未知或负数返回「—」，正确处理 59.96 → 01:00.0 进位。 */
+export function formatTimecode(value) {
+  if (value === null || value === undefined || value === "") return "—";
+  const n = Number(value);
+  if (!Number.isFinite(n) || n < 0) return "—";
+  const tenths = Math.round(n * 10);
+  const totalSeconds = Math.floor(tenths / 10);
+  const dec = tenths % 10;
+  const mins = Math.floor(totalSeconds / 60);
+  const secs = totalSeconds % 60;
+  return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}.${dec}`;
+}
+
+/** 累计起止时间区间展示（素材缺失导致起止未知时如实提示）。 */
+export function formatTimeRange(start, end) {
+  const s = formatTimecode(start);
+  const e = formatTimecode(end);
+  if (s === "—" || e === "—") return "时间未定";
+  return `${s} – ${e}`;
+}
+
+/**
+ * 单镜逐动作 blockers 严格归一化（零死按钮契约）。
+ *
+ * 纪律：
+ *   1. 只信任后端显式下发的 ``ready === true`` 且 ``reason`` 为空；
+ *   2. 后端若漏掉某动作（或整条 blockers 缺失），默认判为不可执行并给出明确中文原因，
+ *      绝不私自猜测「大概能点」；
+ *   3. 不可执行时必然有非空 ``reason``，前端直接绑定按钮禁用态与原因文案。
+ */
+export function normalizeShotBlockers(shot) {
+  const rawList = Array.isArray(shot?.blockers) ? shot.blockers : [];
+  const rawMap = new Map();
+  for (const item of rawList) {
+    if (item && typeof item.action === "string") {
+      rawMap.set(item.action, item);
+    }
+  }
+  const byAction = {};
+  const list = [];
+  for (const action of REWORK_ACTION_ORDER) {
+    const raw = rawMap.get(action);
+    const defaultLabel = REWORK_ACTION_LABELS[action] || action;
+    if (!raw) {
+      const entry = {
+        action,
+        label: defaultLabel,
+        ready: false,
+        disabled: true,
+        reason: "尚未读取到该动作的后端前置条件，请刷新时间轴后重试",
+        url: "",
+      };
+      byAction[action] = entry;
+      list.push(entry);
+      continue;
+    }
+    const reasonText = typeof raw.reason === "string" ? raw.reason.trim() : "";
+    const ready = raw.ready === true && reasonText === "";
+    const entry = {
+      action,
+      label: raw.label || defaultLabel,
+      ready,
+      disabled: !ready,
+      reason: ready ? "" : reasonText || "当前不满足执行条件，请检查素材或等待任务完成",
+      url: typeof raw.url === "string" ? raw.url : "",
+    };
+    byAction[action] = entry;
+    list.push(entry);
+  }
+  return { byAction, list };
+}
+
+/** 读取指定动作的 blocker 状态（找不到动作同样保守禁用）。 */
+export function getActionBlocker(shot, action) {
+  const { byAction } = normalizeShotBlockers(shot);
+  return (
+    byAction[action] || {
+      action: String(action || ""),
+      label: REWORK_ACTION_LABELS[action] || String(action || "未知操作"),
+      ready: false,
+      disabled: true,
+      reason: "不支持的操作类型",
+      url: "",
+    }
+  );
+}
+
+/** 单镜时长输入校验（与 backend rework_shot 1–600 整数秒保持一致）。 */
+export function validateReworkDuration(raw) {
+  if (raw === null || raw === undefined || String(raw).trim() === "") {
+    return { valid: false, value: null, reason: "请输入目标镜头时长（1–600 整数秒）" };
+  }
+  const n = Number(raw);
+  if (!Number.isInteger(n)) {
+    return { valid: false, value: null, reason: "镜头时长必须为整数秒（例如 4）" };
+  }
+  if (n < 1 || n > 600) {
+    return { valid: false, value: null, reason: `镜头时长必须在 1–600 秒之间，当前输入为 ${n} 秒` };
+  }
+  return { valid: true, value: n, reason: "" };
+}
+
+/** 归一化时间轴单镜对象（纯函数，保留全部后端原始字段并补齐视图派生值）。 */
+export function normalizeTimelineShot(shot) {
+  if (!shot || typeof shot !== "object") return null;
+  const degradations = Array.isArray(shot.degradations) ? shot.degradations : [];
+  const backendLabels = Array.isArray(shot.degradation_labels) ? shot.degradation_labels : [];
+  const degradationBadges = degradations.map((tag, index) =>
+    degradationBadge(tag, backendLabels[index] || "")
+  );
+  const { byAction: blockersByAction, list: blockersList } = normalizeShotBlockers(shot);
+  const activeJob =
+    shot.active_job && ["pending", "running"].includes(shot.active_job.status)
+      ? shot.active_job
+      : null;
+  const changedSinceExport = shot.changed_since_export === true;
+  const changedFieldLabels = formatChangedFields(shot.changed_fields);
+  const subtitle = typeof shot.subtitle === "string" ? shot.subtitle.trim() : "";
+  const dialogue = typeof shot.dialogue === "string" ? shot.dialogue.trim() : "";
+
+  return {
+    ...shot,
+    startText: formatTimecode(shot.start_time),
+    endText: formatTimecode(shot.end_time),
+    timeRangeText: formatTimeRange(shot.start_time, shot.end_time),
+    segmentDurationText: seconds(shot.segment_duration ?? shot.duration),
+    scriptDurationText: seconds(shot.duration),
+    degradationBadges,
+    changedSinceExport,
+    needsRecompose: changedSinceExport,
+    changedFieldLabels,
+    blockersByAction,
+    blockersList,
+    activeJob,
+    hasActiveJob: activeJob !== null,
+    hasDialogue: dialogue.length > 0,
+    hasSubtitle: subtitle.length > 0,
+    hasImagePreview: Boolean(shot.image_url),
+    hasVideoPreview: Boolean(shot.video_url),
+    hasVoicePreview: Boolean(shot.voice_url),
+  };
+}
+
+/**
+ * 归一化整集时间轴（``GET /episodes/{id}/timeline``）。
+ *
+ * 严格按 ``shot_index`` 升序排序（绝不依赖数组恰好有序，也不篡改原数组），
+ * 并把「是否存在变更镜头 → 高亮快速重合片」收口成单一真值。
+ */
+export function normalizeEpisodeTimeline(payload) {
+  if (!payload || typeof payload !== "object") return null;
+  const rawShots = Array.isArray(payload.shots) ? payload.shots : [];
+  const shots = rawShots
+    .map(normalizeTimelineShot)
+    .filter(Boolean)
+    .sort((a, b) => {
+      const idxDiff = (Number(a.shot_index) || 0) - (Number(b.shot_index) || 0);
+      if (idxDiff !== 0) return idxDiff;
+      return String(a.shot_id || "").localeCompare(String(b.shot_id || ""));
+    });
+
+  const changedShots = shots.filter((s) => s.changedSinceExport);
+  const changedShotCount =
+    typeof payload.changed_shot_count === "number" && Number.isFinite(payload.changed_shot_count)
+      ? Math.max(0, payload.changed_shot_count)
+      : changedShots.length;
+  const changedShotIds = Array.isArray(payload.changed_shot_ids)
+    ? payload.changed_shot_ids
+    : changedShots.map((s) => s.shot_id);
+
+  const degCounts = payload.degradations && typeof payload.degradations === "object"
+    ? payload.degradations
+    : {};
+  const degLabels = payload.degradation_labels && typeof payload.degradation_labels === "object"
+    ? payload.degradation_labels
+    : {};
+  const degradationSummary = Object.entries(degCounts)
+    .filter(([, count]) => Number(count) > 0)
+    .map(([tag, count]) => ({
+      ...degradationBadge(tag, degLabels[tag] || ""),
+      count: Number(count),
+    }));
+
+  const fr = payload.fast_recompose && typeof payload.fast_recompose === "object"
+    ? payload.fast_recompose
+    : null;
+  const frReason = typeof fr?.reason === "string" ? fr.reason.trim() : "";
+  const frAvailable = fr?.available === true && frReason === "";
+  const fastRecompose = {
+    available: frAvailable,
+    highlighted: frAvailable && changedShotCount > 0,
+    url: typeof fr?.url === "string" ? fr.url : "",
+    expectedReusedCount: Math.max(0, Number(fr?.expected_reused_count ?? 0) || 0),
+    expectedRerenderedCount: Math.max(0, Number(fr?.expected_rerendered_count ?? 0) || 0),
+    reason: frAvailable ? "" : frReason || "当前无法快速重合片，请先检查成片版本与素材状态",
+  };
+
+  const activeExportJob =
+    payload.active_export_job &&
+    ["pending", "running"].includes(payload.active_export_job.status)
+      ? payload.active_export_job
+      : null;
+
+  return {
+    episodeId: payload.episode_id || "",
+    episodeTitle: payload.episode_title || "",
+    preferVideo: payload.prefer_video !== false,
+    totalDuration: Number.isFinite(Number(payload.total_duration))
+      ? Number(payload.total_duration)
+      : null,
+    totalDurationText: formatTimecode(payload.total_duration),
+    shotCount: shots.length,
+    shots,
+    missing: Array.isArray(payload.missing) ? payload.missing : [],
+    notes: Array.isArray(payload.notes) ? payload.notes : [],
+    degradationSummary,
+    exportedVersion: payload.exported_version ?? null,
+    exportedExportId: payload.exported_export_id ?? null,
+    exportedFileUrl: payload.exported_file_url || "",
+    changedShotCount,
+    changedShotIds,
+    hasChangedShots: changedShotCount > 0,
+    hasActiveShotJobs: shots.some((s) => s.hasActiveJob),
+    activeExportJob,
+    fastRecompose,
+    exportConfig:
+      payload.export_config && typeof payload.export_config === "object"
+        ? payload.export_config
+        : {},
+  };
+}
+
+/**
+ * 解析成片版本的缓存复用 / 重渲染镜头计数（兼容顶层镜像与 config_json）。
+ */
+export function exportRecomposeStats(item) {
+  if (!item || typeof item !== "object") {
+    return {
+      fastRecompose: false,
+      reusedCount: 0,
+      rerenderedCount: 0,
+      hasCounts: false,
+      summaryText: "",
+    };
+  }
+  const config = item.config && typeof item.config === "object" ? item.config : {};
+  const fastRecompose = Boolean(item.fast_recompose ?? config.fast_recompose);
+  const rawReused = item.reused_shot_count ?? config.reused_shot_count;
+  const rawRerendered = item.rerendered_shot_count ?? config.rerendered_shot_count;
+  const reusedCount = Math.max(0, Number(rawReused) || 0);
+  const rerenderedCount = Math.max(0, Number(rawRerendered) || 0);
+  const hasCounts = reusedCount > 0 || rerenderedCount > 0;
+
+  let summaryText = "";
+  if (fastRecompose) {
+    summaryText = `快速重合片 · 复用 ${reusedCount} 镜 / 重渲染 ${rerenderedCount} 镜`;
+  } else if (hasCounts) {
+    summaryText =
+      reusedCount > 0
+        ? `复用 ${reusedCount} 镜 / 重渲染 ${rerenderedCount} 镜`
+        : `完整渲染 · ${rerenderedCount} 镜`;
+  }
+  return {
+    fastRecompose,
+    reusedCount,
+    rerenderedCount,
+    hasCounts,
+    summaryText,
+  };
+}
+
+/**
+ * 音视频播放器状态机（T9 强约束）：
+ * onError 发生时**同步**复位 URL、播放态与加载态，同时把可操作中文错误保留在
+ * 独立字段上，避免已损坏的 <audio>/<video> 残留在页面形成黑框死 UI。
+ */
+export function createMediaPlayerState(initialUrl = "") {
+  return {
+    url: typeof initialUrl === "string" ? initialUrl : "",
+    activeId: "",
+    loading: false,
+    playing: false,
+    error: "",
+    errorId: "",
+  };
+}
+
+export function resetMediaPlayerOnError(state, message, errorTargetId = "") {
+  const targetId = errorTargetId || state?.activeId || "";
+  return {
+    ...(state && typeof state === "object" ? state : {}),
+    url: "",
+    activeId: "",
+    loading: false,
+    playing: false,
+    error: String(message || "媒体加载失败，请重试"),
+    errorId: targetId,
+  };
+}

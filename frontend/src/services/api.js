@@ -259,6 +259,26 @@ export const api = {
   exportFileUrl: (xid) => `${API}/episode-exports/${xid}/file`,
   exportSubtitleUrl: (xid) => `${API}/episode-exports/${xid}/subtitle`,
 
+  // T5/T9：成片时间轴逐镜明细、单镜局部返工与快速重合片
+  // 后端时间轴下发的 image_url / video_url / voice_url / exported_file_url 为根相对路径
+  // （/api/v1/...）；本仓库 Vite 未配 /api 代理，媒体标签必须经 resolveMediaUrl 补全后端根地址。
+  resolveMediaUrl: (url) => {
+    if (!url || typeof url !== "string") return "";
+    const trimmed = url.trim();
+    if (!trimmed) return "";
+    if (/^(https?:|blob:|data:)/i.test(trimmed)) return trimmed;
+    return trimmed.startsWith("/") ? `${BASE}${trimmed}` : `${BASE}/${trimmed}`;
+  },
+  episodeTimeline: (eid, preferVideo = true) => {
+    const params = new URLSearchParams({
+      prefer_video: preferVideo ? "true" : "false",
+    });
+    return req(`/episodes/${eid}/timeline?${params.toString()}`);
+  },
+  fastRecompose: (eid, data = {}) =>
+    json("POST", `/episodes/${eid}/fast-recompose`, data || {}),
+  reworkShot: (sid, data) => json("POST", `/shots/${sid}/rework`, data),
+
   // Production Management System
   dashboard: () => req("/dashboard"),
   workflow: (pid) => req(`/projects/${pid}/workflow`),
