@@ -11,6 +11,11 @@
  *      让创作者知道哪些是必经关卡、哪些只是可选动作。
  */
 
+// 第 3 步（分镜与配音）内部是两个先后有序的子步骤，文案直接由子步骤定义派生，
+// 避免「注册表说配音先行、工作台说先做镜头」这类文案漂移。该模块是零 I/O 纯函数，
+// 在这里 import 不会带入任何运行时副作用。
+import { STORYBOARD_TABS } from '../components/stages/storyboardWorkspace.js';
+
 /** 后端真实阶段（stage 1–8）→ 展示信息。id 必须与 backend workflow_service.STAGES 一致。 */
 export const API_STAGES = [
   { id: 1, name: '故事设定', short: 'Story Bible', icon: 'edit' },
@@ -63,12 +68,25 @@ export const WORKFLOW_STEPS = [
     step: 3,
     key: 'storyboard',
     name: '分镜与配音',
-    short: '镜头 · 台词 · 配音',
+    short: '先分镜镜头 · 后配音',
     icon: 'grid',
     primary: 6,
-    description: '生成镜头描述与台词，优先生成角色配音与字幕时间轴，按配音真实时长对齐每个镜头的目标时长。',
-    deliverable: '可编辑镜头 + 每镜配音与真实时长',
-    stages: [{ id: 6, optional: false, hint: '分镜制作：配音先行，时长同步至镜头' }],
+    // 本步内部是**先后有序**的两个子步骤。文案必须体现顺序：没有镜头就没有
+    // 台词，配音工作台只会是空的。这里只改文案，key / name / primary /
+    // stages[0].id 与后端 stage 6 的映射一律不动（门槛与路由零回归）。
+    description:
+      `先制作分镜镜头与台词（场景、景别、时长、出场角色、对白），再进行角色配音` +
+      `并同步关联配音时长到每个镜头；两步顺序即 ${STORYBOARD_TABS.map(t => t.label).join(' → ')}。`,
+    deliverable: '可编辑的分镜镜头与台词 + 逐镜定稿配音与对齐后的镜头时长',
+    stages: [
+      {
+        id: 6,
+        optional: false,
+        hint:
+          `分镜制作：${STORYBOARD_TABS[0].label}（${STORYBOARD_TABS[0].short}）→ ` +
+          `${STORYBOARD_TABS[1].label}（${STORYBOARD_TABS[1].short}）`,
+      },
+    ],
   },
   {
     step: 4,
