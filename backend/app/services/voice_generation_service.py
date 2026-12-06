@@ -25,7 +25,7 @@ from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
-from app.core.paths import data_dir, projects_dir
+from app.core.paths import TraversalPathError
 from app.database.models import (
     Asset,
     Character,
@@ -45,6 +45,7 @@ from app.providers.tts_provider import (
     default_voice,
     get_voice_provider,
 )
+from app.services import asset_service
 from app.services.episode_service import get_shot
 from app.services.image_generation_service import _job_out
 
@@ -1078,18 +1079,60 @@ FILL_ACTION_REGENERATE = "regenerate"
 FILL_ACTION_REVIEW = "review"
 
 
+def _locate_legacy_media_file(absolute: Path) -> Path:
+    """历史绝对路径 → 当前媒体根内的真实路径（越界抛 :class:`TraversalPathError`）。
+
+    为什么需要这一段兼容：
+        早期版本可能把 ``Asset.file_path`` 写成**绝对路径**（``/Users/…/data/…``）。
+        存储抽象只接受「相对存储根」的 key，因此这里把历史绝对路径**相对化**后
+        再交给存储抽象——既让老项目继续可读，又绝不允许 ``file_path`` 变成读取
+        媒体根之外任意文件的把手（根外路径一律拒绝）。
+    """
+    storage = asset_service.media_storage()
+    root = Path(storage.root).expanduser().resolve()
+    resolved = absolute.expanduser().resolve()
+    if resolved == root or root in resolved.parents:
+        return resolved
+    raise TraversalPathError("配音音频路径超出媒体根目录，已拒绝该请求")
+
+
+def _resolve_voice_file(asset: Asset | None) -> Path | None:
+    """把配音 ``Asset.file_path`` 解析成真实文件；缺失返回 ``None``，越界抛 400。
+
+    读取入口统一收敛在这里，两个调用方共用同一份语义：
+        * ``get_voice_file``（试听/合成）把 ``None`` 翻译成中文 404；
+        * ``_voice_asset_path``（缺音体检）把 ``None`` 当作「文件丢失」。
+
+    解析顺序：
+        1. 先走 :func:`app.services.asset_service.resolve_asset_file`（存储抽象，
+           相对 key 的唯一正解，并对 ``..`` 注入抛中文 400）；
+        2. 若它判定不可用且记录是**历史绝对路径**，再按媒体根相对化兼容一次。
+    """
+    path = asset_service.resolve_asset_file(asset, require_exists=True)
+    if path is not None:
+        return path
+    raw = str(asset.file_path or "").strip() if asset is not None else ""
+    if not raw or not Path(raw).is_absolute():
+        return None
+    try:
+        legacy = _locate_legacy_media_file(Path(raw))
+    except TraversalPathError as exc:
+        raise HTTPException(
+            status_code=400, detail=f"配音音频路径无效：{exc}"
+        ) from None
+    return legacy if asset_service.media_storage().exists(legacy) else None
+
+
 def _voice_asset_path(db: Session, voice: ShotVoice) -> Path | None:
     """配音版本对应的真实音频文件；资产缺失或文件丢失都返回 ``None``。"""
     asset = db.get(Asset, voice.asset_id) if voice.asset_id else None
     if asset is None or not asset.file_path:
         return None
     try:
-        from app.services.asset_service import safe_media_path
-
-        path = safe_media_path(data_dir(), asset.file_path)
+        return _resolve_voice_file(asset)
     except HTTPException:
+        # 库里存着 ``..`` / 根外绝对路径这类非法 key：体检按「文件不可用」处理。
         return None
-    return path if path.is_file() else None
 
 
 def _missing_reason(status: str, *, shot_index: int, candidate_count: int) -> str:
@@ -1465,13 +1508,20 @@ def get_voice(db: Session, voice_id: str) -> ShotVoice:
 
 
 def get_voice_file(db: Session, voice_id: str) -> tuple[Path, str]:
-    """返回配音音频文件路径与 MIME，供试听/合成阶段使用。"""
+    """返回配音音频文件路径与 MIME，供试听/合成阶段使用。
+
+    落盘位置只经存储抽象解析（:func:`asset_service.resolve_asset_file`）：
+        * ``Asset.file_path`` 是相对媒体根的 key，同时兼容历史绝对路径记录；
+        * 记录缺失 → 中文 ``404``；
+        * 路径越界（``..`` / 根外绝对路径）→ 中文 ``400``（由 asset_service 抛出）；
+        * 文件丢失 → 中文 ``404``（绝不返回一个指向空文件的路径）。
+    """
     voice = get_voice(db, voice_id)
     asset = db.get(Asset, voice.asset_id)
     if not asset:
         raise HTTPException(status_code=404, detail="配音音频资产记录已丢失")
-    path = data_dir() / asset.file_path
-    if not path.is_file():
+    path = _resolve_voice_file(asset)
+    if path is None:
         raise HTTPException(status_code=404, detail="配音音频文件已丢失，请重新生成")
     return path, asset.mime_type or "audio/mpeg"
 
@@ -1540,13 +1590,15 @@ def _save_version(
     实测后写入 ``ShotVoice.duration``，探测失败写 ``None``（绝不猜测），
     这样「时长同步」接口读到的永远是真实数据。
     """
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(audio)  # 先落盘：已成功合成的音频永不丢失
+    storage = asset_service.media_storage()
+    # 落盘只走存储抽象（自动建父目录）：先落盘，已成功合成的音频永不丢失。
+    path = storage.write_bytes(path, audio)
 
     # 只探测一次：既写进版本记录，也用于任务阶段文案（真实数据，不估算）
     measured = ffprobe_duration(path)
 
-    rel_path = path.relative_to(data_dir())
+    # 库里只存相对 key（``projects/...``），把存储细节留给后端实现。
+    rel_path = asset_service.media_relative(path)
     for attempt in range(max_retries):
         try:
             with db.begin_nested():
@@ -1673,10 +1725,12 @@ async def run_job(job_id: str, provider=None) -> None:
         # 后续整集合成都会受影响。
         suffix, mime_type = audio_container(getattr(result, "audio_format", None))
         filename = f"voice_{uuid.uuid4().hex[:12]}{suffix}"
-        path = (
-            projects_dir() / job.project_id / "voices"
-            / job.shot_id / filename
+        # 目标位置由存储抽象解析（相对 key 形态与重构前完全一致），
+        # 业务层不再自己拼 projects_dir()，迁到对象存储时无需改这里。
+        rel_path = (
+            f"projects/{job.project_id}/voices/{job.shot_id}/{filename}"
         )
+        path = asset_service.media_storage().path(rel_path)
         voice, measured = _save_version(
             db, job, config, path, filename, result.audio, mime_type=mime_type
         )

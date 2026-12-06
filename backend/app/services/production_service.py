@@ -6,7 +6,7 @@ from pathlib import Path
 from fastapi import HTTPException
 from sqlalchemy.orm import Session
 
-from app.core.paths import output_dir
+from app.core.paths import SCOPE_OUTPUT, TraversalPathError, get_storage
 from app.database.models import (
     Asset, Character, Episode, GenerationJob, ProductionState, Prop, Scene, Shot, ShotEntityLink,
     ShotImage, ShotVideo,
@@ -896,6 +896,44 @@ def package_validation(db: Session, episode_id: str) -> dict:
     return {"ready": all(checks.values()), "checks": checks, "missing_images": missing_images}
 
 
+#: 制作包在 ``SCOPE_OUTPUT`` 里的相对 key 前缀。
+PRODUCTION_PACKAGE_SUBDIR = "production_packages"
+
+
+def production_package_key(episode_id: str) -> str:
+    """制作包的存储相对 key（``production_packages/<episode_id>.json``）。
+
+    单独抽成纯函数，让「写」与「下载」共用同一份 key 规则，避免两边各拼一次
+    路径出现口径差；同时把 ``episode_id`` 里的 ``..`` / ``/`` 拦在写盘之前。
+    """
+    safe_id = str(episode_id).strip()
+    if not safe_id or safe_id in (".", "..") or "/" in safe_id or "\\" in safe_id:
+        raise HTTPException(status_code=400, detail="剧集 ID 无效，无法生成制作包")
+    return f"{PRODUCTION_PACKAGE_SUBDIR}/{safe_id}.json"
+
+
+def resolve_production_package_path(episode_id: str) -> Path:
+    """制作包的真实落盘路径；越界抛中文 ``400``，文件缺失抛中文 ``404``。
+
+    下载接口与任何「把制作包交给别的工具」的调用方都走这里，保证：
+        * 路径一律经 ``get_storage(SCOPE_OUTPUT)`` 解析，业务层不再自己拼接；
+        * 绝不把 ``..`` 之类的越界 key 变成读取任意文件的把手；
+        * 缺文件时给可操作的中文提示，而不是让 ``FileResponse`` 抛底层 500。
+    """
+    storage = get_storage(SCOPE_OUTPUT)
+    try:
+        path = storage.path(production_package_key(episode_id))
+    except TraversalPathError as exc:
+        raise HTTPException(
+            status_code=400, detail=f"制作包路径无效：{exc}"
+        ) from None
+    if not storage.exists(path):
+        raise HTTPException(
+            status_code=404, detail="制作包文件不存在，请先重新生成制作包"
+        )
+    return path
+
+
 def build_production_package(db: Session, episode_id: str) -> dict:
     validation = package_validation(db, episode_id)
     episode = episode_service.get_episode(db, episode_id)
@@ -922,8 +960,9 @@ def build_production_package(db: Session, episode_id: str) -> dict:
         "asset_manifest": [{"asset_id": a.id, "type": a.asset_type, "path": a.file_path} for a in db.query(Asset).filter(Asset.project_id == episode.project_id).all()],
         "validation": validation,
     }
-    directory = output_dir() / "production_packages"
-    directory.mkdir(parents=True, exist_ok=True)
-    path = directory / f"{episode_id}.json"
-    path.write_text(json.dumps(package, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+    # 制作包落盘只走存储抽象：自动建目录、越界拒绝，业务层不碰 output_dir()。
+    get_storage(SCOPE_OUTPUT).write_text(
+        production_package_key(episode_id),
+        json.dumps(package, ensure_ascii=False, indent=2, default=str),
+    )
     return package
