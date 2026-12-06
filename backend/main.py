@@ -17,6 +17,7 @@ from app.api import (
     episodes,
     extraction,
     image_generation,
+    preflight,
     production,
     projects,
     props,
@@ -109,6 +110,9 @@ for router in (
     voice_generation.router,
     episode_export.router,
     production.router,
+    # 启动前环境体检（Preflight Doctor）与算力/模型 Profile 清单：
+    # 只读诊断接口，不写库、不改配置，供启动页与设置页共用。
+    preflight.router,
 ):
     app.include_router(router, prefix=settings.api_prefix)
 
