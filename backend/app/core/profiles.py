@@ -65,6 +65,7 @@ PROFILE_CATALOG: dict[str, dict] = {
         # ---- LLM
         "llm_provider": "ollama",
         "llm_model": "qwen3:4b",
+        "narrator_voice": "",
     },
     # ------------------------------------------------------------------ 云端档
     "cloud_hq": {
@@ -89,6 +90,7 @@ PROFILE_CATALOG: dict[str, dict] = {
         # ---- LLM
         "llm_provider": "deepseek",
         "llm_model": "deepseek-chat",
+        "narrator_voice": "zh-CN-YunjianNeural",
     },
 }
 
@@ -108,6 +110,7 @@ _PROFILE_FIELDS: dict[str, tuple[type, ...]] = {
     "fps": (int,),
     "llm_provider": (str,),
     "llm_model": (str,),
+    "narrator_voice": (str,),
 }
 
 #: 图像模型 id 前缀 -> 架构族。与 ``ComfyUIProvider._model_spec`` 的 id 约定保持一致：
@@ -178,6 +181,7 @@ def list_profiles() -> list[dict]:
                 "fps": entry.get("fps") or 0,
                 "llm_provider": entry.get("llm_provider") or "",
                 "llm_model": entry.get("llm_model") or "",
+                "narrator_voice": entry.get("narrator_voice") or "",
                 "is_default": name == DEFAULT_PROFILE_NAME,
             }
         )
@@ -378,6 +382,10 @@ def validate_profile(profile: dict | str | None = None) -> dict:
         )
 
     resolved = deepcopy(dict(profile))
+    narrator = str(profile.get("narrator_voice") or "").strip()
+    effective_narrator = narrator or str(getattr(settings, "narrator_voice", "") or "").strip()
+    resolved["narrator_voice"] = effective_narrator
+    resolved["narrator_voice_source"] = "profile" if narrator else ("settings" if effective_narrator else "")
     # 同时给出 name / profile_name：建任务处可能用任意一个键写快照，
     # 两者始终一致，避免下游读到缺失键后再去猜默认档。
     resolved["name"] = profile_name
@@ -434,7 +442,7 @@ def profile_settings_overrides(profile: dict | str | None = None) -> dict:
     """
     resolved = validate_profile(profile)
     video = resolved["video_model"]
-    return {
+    overrides = {
         "profile_name": resolved["name"],
         "image_model": resolved["image_model"],
         "video_model_id": video["model_id"],
@@ -453,6 +461,9 @@ def profile_settings_overrides(profile: dict | str | None = None) -> dict:
         "llm_provider": resolved["llm_provider"],
         "model": resolved["llm_model"],
     }
+    if resolved.get("narrator_voice_source") == "profile":
+        overrides["narrator_voice"] = resolved["narrator_voice"]
+    return overrides
 
 
 def freeze_profile_snapshot(profile: dict | str | None = None) -> dict:

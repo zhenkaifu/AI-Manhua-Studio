@@ -786,6 +786,37 @@ def migrate_autopilot_runs() -> dict:
     }
 
 
+def migrate_shot_voice_lines() -> dict:
+    """为 shot_voices 幂等增加 lines_json 列（历史整段版本统一置为 '[]'）。"""
+    from app.database.connection import Base
+    from app.database.models import ShotVoice
+
+    created, added = False, []
+    with engine.begin() as conn:
+        tables = {r[0] for r in conn.execute(text("SELECT name FROM sqlite_master WHERE type = 'table'"))}
+        if "shot_voices" not in tables:
+            created = True
+        else:
+            existing = {r[1] for r in conn.execute(text("PRAGMA table_info(shot_voices)"))}
+            if "lines_json" not in existing:
+                conn.execute(text("ALTER TABLE shot_voices ADD COLUMN lines_json TEXT DEFAULT '[]'"))
+                added.append("lines_json")
+            conn.execute(text("UPDATE shot_voices SET lines_json = '[]' WHERE lines_json IS NULL OR TRIM(lines_json) = ''"))
+    if created:
+        Base.metadata.create_all(engine, tables=[ShotVoice.__table__])
+    with engine.connect() as conn:
+        cols = {r[1] for r in conn.execute(text("PRAGMA table_info(shot_voices)"))}
+        if "lines_json" not in cols:  # pragma: no cover
+            raise RuntimeError("shot_voices 缺少列：lines_json")
+        nulls = conn.execute(text("SELECT COUNT(*) FROM shot_voices WHERE lines_json IS NULL")).scalar()
+    return {
+        "columns_added": [f"shot_voices.{c}" for c in added],
+        "table_created": created,
+        "already_exists": not created and not added,
+        "null_rows": int(nulls or 0),
+    }
+
+
 # ---------- 迁移注册表：新增迁移必须在这里登记 ----------
 
 #: 生产启动时按顺序执行的迁移名（顺序 = 依赖顺序，**只增不改**）。
@@ -804,6 +835,7 @@ MIGRATION_SEQUENCE: tuple[str, ...] = (
     "migrate_character_default_voice",
     "migrate_autopilot_runs",
     "migrate_shot_audio_lines",
+    "migrate_shot_voice_lines",
 )
 
 

@@ -29,6 +29,8 @@ DEFAULT_IMAGE_MODEL_ID = "fast:sd15:AOM3A1_orangemixs.safetensors"
 #: 配音默认声音：中文普通话清朗少年音，适合国漫男主与旁白。
 DEFAULT_TTS_VOICE = "zh-CN-YunxiNeural"
 
+DEFAULT_NARRATOR_VOICE = "zh-CN-XiaoxiaoNeural"
+
 
 def _alias(name: str) -> AliasChoices:
     """同时接受 ``COMFYUI_*`` 与历史 ``MANHUA_COMFYUI_*`` 两种写法。
@@ -177,6 +179,13 @@ class Settings(BaseSettings):
     tts_default_voice: str = Field(
         default=DEFAULT_TTS_VOICE,
         validation_alias=_tts_alias("TTS_DEFAULT_VOICE"),
+    )
+    #: 纯旁白（narration 且无 character）音色；留空视为未配置，回退 tts_default_voice 并记录降级。
+    narrator_voice: str = Field(
+        default=DEFAULT_NARRATOR_VOICE,
+        validation_alias=AliasChoices(
+            "NARRATOR_VOICE", "MANHUA_NARRATOR_VOICE", "TTS_NARRATOR_VOICE"
+        ),
     )
     #: 默认音色参数，必须是 Edge-TTS 认得的写法（``+10%`` / ``+0Hz``）。
     tts_default_rate: str = Field(default="+0%", validation_alias=_tts_alias("TTS_DEFAULT_RATE"))

@@ -24,8 +24,8 @@ from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
-from app.core.config import settings
-from app.core.paths import TraversalPathError
+from app.core.config import DEFAULT_NARRATOR_VOICE, settings
+from app.core.paths import SCOPE_TEMP, TraversalPathError, get_storage
 from app.database.models import (
     Asset,
     Character,
@@ -150,19 +150,24 @@ def _voice_config(job: GenerationJob) -> dict:
 
 
 def _snapshot(text: str, voice: str, rate: str, pitch: str, volume: str,
-              provider: str) -> str:
-    """冻结本次任务的全部输入参数。Provider 也一起冻结，重试不会换链路。"""
-    return json.dumps(
-        {
-            "text": text,
-            "voice": voice,
-            "rate": rate,
-            "pitch": pitch,
-            "volume": volume,
-            "provider": provider,
-        },
-        ensure_ascii=False,
-    )
+              provider: str, lines: list[dict] | None = None) -> str:
+    """冻结本次任务的全部输入参数。Provider 也一起冻结，重试不会换链路。
+
+    ``lines`` 为逐行配音计划（T15）。``None`` 表示「本次按整段合成」，
+    与 ``[]`` 区分开：后者只可能是历史快照的脏数据，同样按整段合成处理，
+    但语义上我们只冻结 ``None`` 或非空计划。
+    """
+    payload = {
+        "text": text,
+        "voice": voice,
+        "rate": rate,
+        "pitch": pitch,
+        "volume": volume,
+        "provider": provider,
+    }
+    if lines:
+        payload["lines"] = lines
+    return json.dumps(payload, ensure_ascii=False)
 
 
 def _resolve_provider(provider_name: str | None):
@@ -181,8 +186,21 @@ def _resolve_provider(provider_name: str | None):
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
+def voice_lines(voice: ShotVoice) -> list[dict]:
+    """读取某个配音版本的逐行明细；旧版本（整段合成）返回空数组。
+
+    读接口绝不能因为一行脏 JSON 打成 500，因此解析失败一律退化为 ``[]``。
+    """
+    try:
+        value = json.loads(getattr(voice, "lines_json", "[]") or "[]")
+    except (TypeError, ValueError):
+        return []
+    return value if isinstance(value, list) else []
+
+
 def _voice_out(db: Session, voice: ShotVoice) -> dict:
     asset = db.get(Asset, voice.asset_id)
+    lines = voice_lines(voice)
     return {
         "id": voice.id,
         "shot_id": voice.shot_id,
@@ -198,6 +216,11 @@ def _voice_out(db: Session, voice: ShotVoice) -> dict:
         "duration": voice.duration,
         "is_selected": bool(voice.is_selected),
         "mime_type": asset.mime_type if asset else "audio/mpeg",
+        # T15：逐行明细（文本/角色/音色/实测时长/降级原因）。
+        # 旧版本为 []，前端据此显示「历史整段配音」而不是伪造逐行信息。
+        "lines": lines,
+        "line_count": len(lines),
+        "fallback_count": sum(1 for item in lines if item.get("fallback_reason")),
         "created_at": voice.created_at,
     }
 
@@ -470,6 +493,38 @@ def _last_job(db: Session, shot_id: str) -> GenerationJob | None:
 VOICE_SOURCE_EXPLICIT = "explicit"      # 用户在本次请求里显式指定
 VOICE_SOURCE_CHARACTER = "character"    # 回退到角色档案的默认音色
 VOICE_SOURCE_GLOBAL = "global"          # 回退到 backend/.env 的全局默认
+VOICE_SOURCE_NARRATOR = "narrator"      # 旁白音色配置（NARRATOR_VOICE / Profile）
+
+
+def narrator_voice(profile: dict | None = None) -> str:
+    """旁白实际生效的音色：Profile 快照 > ``NARRATOR_VOICE`` 配置 > 默认常量。
+
+    Profile 快照（``freeze_profile_snapshot``）里已经折算成确定字符串，因此
+    任务创建时把该值冻结进行计划后，执行期改配置也不会让任务漂移。
+    任何环节缺失都退回 :data:`DEFAULT_NARRATOR_VOICE`，绝不返回空串——
+    空音色会让 TTS 报错或悄悄换声。
+    """
+    if isinstance(profile, dict):
+        candidate = str(profile.get("narrator_voice") or "").strip()
+        if candidate:
+            return candidate
+    configured = str(getattr(settings, "narrator_voice", "") or "").strip()
+    return configured or DEFAULT_NARRATOR_VOICE
+
+
+def _frozen_narrator_voice() -> str:
+    """取当前生效 Profile 冻结后的旁白音色；Profile 解析失败时退回配置值。
+
+    Profile 只用于「覆盖旁白音色」，它解析失败（例如配额/目录被改坏）不应
+    让配音任务连创建都做不到——但这属于**显式降级**：调用方会看到
+    ``narrator_voice_source="settings"``，而不是被伪装成 Profile 生效。
+    """
+    try:
+        from app.core.profiles import freeze_profile_snapshot
+
+        return narrator_voice(freeze_profile_snapshot(None))
+    except Exception:
+        return narrator_voice(None)
 
 
 def _project_id_of(db: Session, shot: Shot) -> str | None:
@@ -624,6 +679,157 @@ def speaker_character(db: Session, shot: Shot) -> tuple[Character | None, str | 
     只读；判定规则见 :meth:`SpeakerIndex.speaker`。
     """
     return _speaker_index_for_shot(db, shot).speaker(shot)
+
+
+# --------------------------------------------------- 逐行音色计划（T15）
+
+#: 行间插入的固定静音时长（秒）：多角色对白之间必须有可感知的停顿，
+#: 否则两个角色的话会连成一句，听感上分不清是谁在说。
+VOICE_LINE_GAP_SECONDS = 0.3
+
+#: 逐行合成用的静音源与采样参数。所有行统一重采样成 48kHz 单声道 PCM，
+#: 拼接时才能 ``-c copy`` 不二次编码（不同 TTS 输出的采样率/声道数可能不同）。
+LINE_SILENCE_SAMPLE_RATE = 48000
+LINE_CONCAT_ARGS = ("-c", "copy")
+
+
+def shot_audio_lines(shot: Shot) -> list[dict]:
+    """读取该镜头的结构化音频行（``Shot.audio_lines_json``），脏数据一律退化为空。
+
+    与 ``episode_service.normalize_audio_lines`` 的分工：那里负责**写入期**严格
+    校验，这里只负责**读取期**容错——历史库该列可能为 NULL 或手工写坏，
+    绝不能因为一行脏 JSON 让配音任务无法创建。
+    """
+    try:
+        value = json.loads(getattr(shot, "audio_lines_json", "[]") or "[]")
+    except (TypeError, ValueError):
+        return []
+    if not isinstance(value, list):
+        return []
+    return [line for line in value if isinstance(line, dict)]
+
+
+def _line_voice(
+    line: dict,
+    *,
+    index: SpeakerIndex,
+    explicit: str | None,
+    narrator: str,
+    global_default: str,
+) -> tuple[str, str, str | None]:
+    """解析单行音色，返回 ``(voice, source, fallback_reason)``。
+
+    解析链（与整段配音的 :func:`resolve_shot_voice` 保持同一口径）：
+        1. 用户显式指定音色 → 全部行都用它（含旁白行，显式优先）；
+        2. ``dialogue`` 行 → 说话人角色的 ``default_voice``；
+        3. ``narration`` 且带 ``character``（内心独白）→ 该角色音色；
+        4. ``narration`` 且无 ``character``（纯旁白）→ 旁白音色配置；
+        5. 任一步解析不到 → 全局默认音色，并把**原因**写进 ``fallback_reason``
+           （显式降级：不阻断流程，但产物自己解释自己）。
+    """
+    line_type = str(line.get("type") or "dialogue").strip().lower()
+    character_name = line.get("character")
+    character_name = str(character_name).strip() if character_name else ""
+
+    if explicit:
+        return explicit, VOICE_SOURCE_EXPLICIT, None
+
+    if line_type == "narration" and not character_name:
+        return narrator, VOICE_SOURCE_NARRATOR, None
+
+    character = index.match_by_name(character_name) if character_name else None
+    if character is None:
+        if character_name:
+            reason = f"说话人「{character_name}」没有对应的角色档案"
+        else:
+            reason = "该对白行没有写说话人，无法匹配角色默认音色"
+        return (
+            global_default,
+            VOICE_SOURCE_GLOBAL,
+            f"{reason}，已回退全局默认音色 {global_default}",
+        )
+
+    default = (character.default_voice or "").strip()
+    if not default:
+        return (
+            global_default,
+            VOICE_SOURCE_GLOBAL,
+            f"角色「{character.name}」还没有设置默认音色，"
+            f"已回退全局默认音色 {global_default}",
+        )
+    return default, VOICE_SOURCE_CHARACTER, None
+
+
+def build_line_plan(
+    db: Session,
+    shot: Shot,
+    index: SpeakerIndex | None = None,
+    *,
+    voice: str | None = None,
+    narrator: str | None = None,
+    default_text: str | None = None,
+) -> list[dict] | None:
+    """把该镜头拆成逐行配音计划（纯读，不写库），供建任务时冻结进快照。
+
+    返回 ``None`` 表示**没有可用的结构化行**：老镜头只有 ``dialogue`` 字符串，
+    必须继续走原有的「整段合成」路径，行为零变化（这是兼容性红线）。
+
+    返回列表时每个元素都是可 JSON 序列化的完整行计划::
+
+        {"index": 1, "type": "dialogue", "character": "林昭",
+         "text": "你终于来了。", "voice": "zh-CN-YunjianNeural",
+         "voice_source": "character", "fallback_reason": None,
+         "duration": None}
+
+    ``voice_source`` 让前端能直接展示「这一行用了哪来的音色」；
+    ``fallback_reason`` 非空即表示该行发生了**显式降级**。
+    """
+    lines = shot_audio_lines(shot)
+    if not lines:
+        return None
+
+    active_index = index if index is not None else _speaker_index_for_shot(db, shot)
+    explicit = (voice or "").strip() or None
+    narrator_voice_value = narrator or _frozen_narrator_voice()
+    global_default = default_voice()
+    # 用户显式指定了配音文本时，只有一行仍沿用结构化类型/角色，
+    # 文本以用户输入为准（与旧路径 `text or default_text` 的优先级一致）。
+    override_text = (default_text or "").strip() or None
+
+    plan: list[dict] = []
+    for position, line in enumerate(lines, start=1):
+        text = str(line.get("text") or "").strip()
+        if not text:
+            # 空文本行不送 TTS（合成必然失败），跳过但不隐藏：
+            # 前端看到的行序号与落库行数会因此少于 audio_lines，属可核对差异。
+            continue
+        if override_text and len(lines) == 1:
+            text = override_text
+        chosen, source, reason = _line_voice(
+            line,
+            index=active_index,
+            explicit=explicit,
+            narrator=narrator_voice_value,
+            global_default=global_default,
+        )
+        plan.append(
+            {
+                "index": len(plan) + 1,
+                "source_index": position,
+                "type": "narration"
+                if str(line.get("type") or "").strip().lower() == "narration"
+                else "dialogue",
+                "character": (str(line.get("character")).strip() or None)
+                if line.get("character")
+                else None,
+                "text": text,
+                "voice": chosen,
+                "voice_source": source,
+                "fallback_reason": reason,
+                "duration": None,
+            }
+        )
+    return plan or None
 
 
 def resolve_shot_voice(
@@ -824,6 +1030,16 @@ def create_job(
     # 解析结果随后被冻结进 task 快照，排队期间改角色档案不会让任务漂移。
     resolution = resolve_shot_voice(db, shot, voice)
     chosen_voice = resolution["voice"]
+
+    # T15：逐行音色计划也在**创建时**一次算好并冻结。执行期只读快照，
+    # 因此排队期间改角色音色 / 旁白音色都不会让已完成的任务「漂移」。
+    # 老镜头（没有结构化 lines）冻结 None，走原有整段合成路径，行为零变化。
+    line_plan = build_line_plan(
+        db, shot, voice=voice, default_text=(text or "").strip() or None
+    )
+    if not line_plan:
+        # 冻结 None 而不是 []：明确表达「本次是整段合成」，前端不会被空数组误导
+        line_plan = None
     try:
         checked_rate, checked_pitch, checked_volume = normalize_voice_options(
             rate, pitch, volume,
@@ -859,7 +1075,7 @@ def create_job(
         upscale=1,
         reference_override=_snapshot(
             final_text, chosen_voice, checked_rate, checked_pitch, checked_volume,
-            active_provider,
+            active_provider, line_plan,
         ),
     )
     db.add(job)
@@ -872,6 +1088,8 @@ def create_job(
         **_job_out(job, db),
         # 与快照里冻结的音色保持一致；前端据此展示「谁定的这个声音」
         "voice": chosen_voice,
+        # 逐行计划（含每行音色与降级原因）；整段合成时为 None
+        "line_plan": line_plan,
         "voice_source": resolution["source"],
         "voice_character_id": resolution["character_id"],
         "voice_character_name": resolution["character_name"],
@@ -1580,6 +1798,7 @@ def retry_job(db: Session, job_id: str) -> dict:
 def _save_version(
     db: Session, job: GenerationJob, config: dict, path: Path, filename: str,
     audio: bytes, max_retries: int = 5, mime_type: str = "audio/mpeg",
+    *, lines: list[dict] | None = None,
 ) -> tuple[ShotVoice, float | None]:
     """落盘 + 实测时长 + 分配版本号 + 入库，统一在一个事务里；唯一索引兜底并发。
 
@@ -1589,6 +1808,9 @@ def _save_version(
     返回值 ``(voice, measured_duration)``：时长在**同一个事务**里由 ffprobe
     实测后写入 ``ShotVoice.duration``，探测失败写 ``None``（绝不猜测），
     这样「时长同步」接口读到的永远是真实数据。
+
+    ``lines`` 是该版本的逐行明细（T15）：走整段合成时为 ``None``，落库为 ``[]``，
+    让「有没有逐行信息」在数据里可分辨，前端不做任何猜测。
     """
     storage = asset_service.media_storage()
     # 落盘只走存储抽象（自动建父目录）：先落盘，已成功合成的音频永不丢失。
@@ -1641,7 +1863,9 @@ def _save_version(
                     rate=config.get("rate") or "+0%",
                     pitch=config.get("pitch") or "+0Hz",
                     volume=config.get("volume") or "+0%",
+                    # 逐行合成时 duration 是拼接后的**总**时长（ffprobe 实测）
                     duration=measured,
+                    lines_json=json.dumps(lines, ensure_ascii=False) if lines else "[]",
                     is_selected=not has_selected,
                 )
                 db.add(voice)
@@ -1659,6 +1883,243 @@ def _save_version(
 
             time.sleep(0.1 * (attempt + 1))
     raise RuntimeError("unreachable")
+
+
+# --------------------------------------------------- 逐行合成与拼接（T15）
+
+#: 逐行拼接产物的容器后缀。单独抽成常量而不是散落的 ``"wav"`` 字面量：
+#: ``run_job`` 里的 ``audio_container(...)`` 分支必须认识这个值，否则会退化成
+#: 默认的 mp3 后缀 + mp3 mime —— 一个恒不报错的静默错配（wav 字节存成 .mp3，
+#: 播放器与整集导出会各自猜错格式）。测试 ``test_line_runtime_container_is_known``
+#: 直接锁定二者一致。
+LINE_RUNTIME_CONTAINER = "wav"
+
+
+def svc_concat_suffix() -> str:
+    """逐行拼接产物的后缀（``.wav``），由 :data:`LINE_RUNTIME_CONTAINER` 派生。
+
+    单独暴露成函数是为了让「常量 → 后缀 → 落库 mime」这条链只有**一处**真相：
+    测试直接断言 ``svc_concat_suffix() == audio_container(LINE_RUNTIME_CONTAINER)[0]``，
+    避免某天有人改了常量却漏改后缀。
+    """
+    suffix, _mime = audio_container(LINE_RUNTIME_CONTAINER)
+    return suffix
+
+
+def _temp_storage():
+    """``temp`` 作用域的存储后端（进程内缓存由 ``get_storage`` 负责）。"""
+    return get_storage(SCOPE_TEMP)
+
+
+def _line_work_dir(job: GenerationJob) -> Path:
+    """逐行合成的临时目录：经存储抽象落在 ``temp`` 作用域下，**按任务稳定**。
+
+    中间产物是「合成过程文件」而非交付资产，绝不能落到 ``projects/`` 下
+    （否则会被当成可访问素材）；但同样**不能**绕过存储抽象自己写盘
+    （``tests/test_storage_abstraction.py`` 的源码级守卫会拦住，且上云后
+    本地临时目录对对象存储无意义）。因此统一走 ``get_storage(SCOPE_TEMP)``。
+
+    目录名只带 ``job.id``（不含随机串）：
+        * 重试复用同一目录，旧片段先被清空，不会把上一轮的残片拼进新配音；
+        * 取消/崩溃留下垃圾时，下一次执行会**覆盖式清理**，不会越积越多；
+        * ``job.id`` 是服务端生成的 UUID，不含路径分隔符，天然安全。
+    """
+    key = f"voice_lines/{job.id}"
+    storage = _temp_storage()
+    # 先删后建：上一轮（被取消/崩溃）留下的片段必须清掉，否则会拼进本轮结果
+    storage.delete(key)
+    storage.ensure_dir(key)
+    return storage.resolve(key)
+
+
+def _line_timeout() -> float:
+    """单行 ffmpeg 操作的超时上限，复用配音请求超时配置（不另造一套阈值）。"""
+    return float(getattr(settings, "tts_request_timeout", 120.0) or 120.0) * 2
+
+
+def _run_ffmpeg(args: list[str], *, is_cancelled=None) -> str:
+    """逐行合成的 ffmpeg 调用统一出口：带超时 + 协作式取消。
+
+    为什么要传 ``is_cancelled``：一个镜头可能有几十行，用户在界面上点「停止」
+    时不该等到最后一行才生效。``ffmpeg_provider.run`` 会在检查点终止子进程并抛
+    ``FFmpegCancelled``，这里翻成 :class:`GenerationCancelled`，
+    与 TTS 阶段的取消语义完全一致（对外只暴露一种「用户已停止」）。
+    """
+    probe = (lambda: bool(is_cancelled())) if is_cancelled else None
+    try:
+        return ffmpeg_provider.run(args, timeout=_line_timeout(), is_cancelled=probe)
+    except ffmpeg_provider.FFmpegCancelled as exc:
+        raise GenerationCancelled("用户已停止配音") from exc
+
+
+def _silence_path(work_dir: Path, *, is_cancelled=None) -> Path:
+    """生成行间静音片段（``anullsrc`` 合成，不依赖任何外部素材）。
+
+    参数刻意与 :func:`_normalize_line_audio` 完全一致（48kHz / 单声道 /
+    pcm_s16le），这样 concat 解复用器才能 ``-c copy`` 拼接而不必二次编码。
+    """
+    path = work_dir / "silence.wav"
+    _run_ffmpeg(
+        [
+            "-f", "lavfi",
+            "-i", f"anullsrc=r={LINE_SILENCE_SAMPLE_RATE}:cl=mono",
+            "-t", f"{VOICE_LINE_GAP_SECONDS:.3f}",
+            "-ac", "1",
+            "-ar", str(LINE_SILENCE_SAMPLE_RATE),
+            "-c:a", "pcm_s16le",
+            str(path),
+        ],
+        is_cancelled=is_cancelled,
+    )
+    return path
+
+
+def _normalize_line_audio(source: Path, target: Path, *, is_cancelled=None) -> Path:
+    """把单行音频统一重采样成 48kHz 单声道 16bit PCM。
+
+    为什么必须统一：Edge-TTS 输出 mp3、离线引擎可能是 wav/ogg，采样率与声道
+    数各不相同。只有参数完全一致时 concat 解复用器才能 ``-c copy`` 拼接，
+    否则会得到断音或时长错乱的配音轨。
+    """
+    _run_ffmpeg(
+        [
+            "-i", str(source),
+            "-vn",
+            "-ac", "1",
+            "-ar", str(LINE_SILENCE_SAMPLE_RATE),
+            "-c:a", "pcm_s16le",
+            str(target),
+        ],
+        is_cancelled=is_cancelled,
+    )
+    return target
+
+
+def _concat_lines(
+    pieces: list[Path],
+    work_dir: Path,
+    suffix: str | None = None,
+    *,
+    is_cancelled=None,
+) -> Path:
+    """用现有的 concat 清单 + ``ffmpeg_provider.run`` 把逐行音频拼成一条轨。"""
+    list_path = _temp_storage().write_text(
+        work_dir / "concat.txt", ffmpeg_provider.concat_list_content(pieces)
+    )
+    output = work_dir / f"merged{suffix or svc_concat_suffix()}"
+    _run_ffmpeg(
+        [
+            "-f", "concat",
+            "-safe", "0",
+            "-i", str(list_path),
+            *LINE_CONCAT_ARGS,
+            str(output),
+        ],
+        is_cancelled=is_cancelled,
+    )
+    return output
+
+
+def _line_label(line: dict) -> str:
+    """逐行文案里怎么称呼这一行：有角色名用角色名，纯旁白就是「旁白」。"""
+    return str(line.get("character") or "旁白")
+
+
+async def _synthesize_lines(
+    job: GenerationJob,
+    config: dict,
+    plan: list[dict],
+    provider,
+    *,
+    is_cancelled,
+    update_progress,
+) -> tuple[bytes, str, list[dict], float | None]:
+    """按冻结的行计划逐行合成 → 穿插 0.3s 静音 → 拼接成一条镜头配音轨。
+
+    返回 ``(audio_bytes, audio_format, lines, measured_total)``。任何一行的
+    音色问题都已在本函数之外（建任务时）折算过，这里只负责「如实合成」——
+    执行期不读角色档案、不读旁白配置，因此排队期间改音色不会让任务漂移。
+
+    逐行实测时长写回每行明细；拼接后用 ``probe_duration`` 实测**总**时长，
+    该值即 ``ShotVoice.duration`` —— 镜头时长同步以它为准，绝不按行数估算。
+    """
+    work_dir = _line_work_dir(job)
+    pieces: list[Path] = []
+    results: list[dict] = []
+    silence: Path | None = None
+    try:
+        for position, line in enumerate(plan, start=1):
+            if is_cancelled():
+                raise GenerationCancelled("用户已停止配音")
+            # 行序号一律取行计划里**冻结的** index（缺省才退回顺序号）：
+            # 用 enumerate 会在计划被手工整理过时与用户看到/库里的行号错位。
+            line_no = line.get("index") or position
+            await update_progress(
+                f"正在逐行合成配音（{position}/{len(plan)}，{_line_label(line)}）"
+            )
+            try:
+                result = await provider.synthesize(
+                    line["text"],
+                    line.get("voice") or default_voice(),
+                    config.get("rate") or "+0%",
+                    config.get("pitch") or "+0Hz",
+                    config.get("volume") or "+0%",
+                    progress_callback=update_progress,
+                    cancel_callback=is_cancelled,
+                )
+            except GenerationCancelled:
+                raise
+            except ProviderUnavailable as exc:
+                raise RuntimeError(
+                    f"第 {line_no} 行配音合成失败（{_line_label(line)}）：{exc}"
+                ) from exc
+            except ValueError as exc:
+                raise RuntimeError(
+                    f"第 {line_no} 行配音参数无效：{exc}"
+                ) from exc
+            if not result or not getattr(result, "audio", None):
+                raise RuntimeError(
+                    f"第 {line_no} 行配音没有返回音频数据，请重新生成配音"
+                )
+
+            suffix, _mime = audio_container(getattr(result, "audio_format", None))
+            raw_key = work_dir / f"line_{position:03d}_raw{suffix}"
+            raw_path = _temp_storage().write_bytes(raw_key, result.audio)
+            normalized = _normalize_line_audio(
+                raw_path,
+                work_dir / f"line_{position:03d}.wav",
+                is_cancelled=is_cancelled,
+            )
+            # 逐行时长同样交给 ffmpeg_provider.probe_duration 实测：
+            # 与整段合成共用唯一探测入口，不在本层另起子进程
+            measured = ffmpeg_provider.probe_duration(normalized)
+            results.append({**line, "index": line_no, "duration": measured})
+
+            if silence is None:
+                silence = _silence_path(work_dir, is_cancelled=is_cancelled)
+            # 行间固定静音：首行前不插、末行后不插，总时长 = Σ行 + (n-1)×gap
+            if pieces:
+                pieces.append(silence)
+            pieces.append(normalized)
+
+        if not pieces:
+            raise RuntimeError("配音行计划为空，无法合成")
+
+        merged = _concat_lines(pieces, work_dir, is_cancelled=is_cancelled)
+        total = ffmpeg_provider.probe_duration(merged)
+        if not total or total <= 0:
+            # 探测失败不能当成「时长 0 秒」继续入库：那会让镜头时长同步
+            # 静默地把镜头压到最短。显式报错让用户重试，而不是产出坏配音轨。
+            raise RuntimeError("拼接后的配音轨实测时长无效，请重新生成配音")
+        return merged.read_bytes(), LINE_RUNTIME_CONTAINER, results, total
+    finally:
+        # 中间产物只留在 temp 作用域，任务结束即整体清理（失败也不留垃圾）。
+        # 清理本身绝不能让已完成的任务变成失败：吞掉清理异常并忽略即可，
+        # 下一轮 ``_line_work_dir`` 会先删后建，残留也不会污染新结果。
+        try:
+            _temp_storage().delete(work_dir)
+        except Exception:  # pragma: no cover - 清理失败不影响交付物正确性
+            pass
 
 
 async def run_job(job_id: str, provider=None) -> None:
@@ -1702,20 +2163,39 @@ async def run_job(job_id: str, provider=None) -> None:
             db.commit()
 
         active = provider or get_voice_provider()
-        try:
-            result = await active.synthesize(
-                text,
-                config.get("voice") or default_voice(),
-                config.get("rate") or "+0%",
-                config.get("pitch") or "+0Hz",
-                config.get("volume") or "+0%",
-                progress_callback=update_progress,
-                cancel_callback=is_cancelled,
+        # T15：快照里冻结了行计划就逐行合成，否则走原有整段合成（老镜头零变化）。
+        # 执行期**只读快照**，绝不回查最新角色音色 / 旁白音色配置。
+        #
+        # 冻结规则（由 ``create_job`` 保证，这里只做防御性判读）：
+        #   * 有结构化 ``audio_lines`` → 快照 ``lines`` 是非空列表（逐行合成）；
+        #   * 旧镜头只有 ``dialogue`` → 快照里**没有** ``lines`` 键（整段合成）。
+        # 空列表 / 非列表一律视为「走旧路径」：空计划无法拼接出任何音频，
+        # 若当成逐行任务会产出一条 0 秒配音轨——那是比走旧路径更糟的静默降级。
+        frozen_lines = config.get("lines")
+        line_plan = frozen_lines if isinstance(frozen_lines, list) and frozen_lines else None
+        if line_plan:
+            audio, audio_format, lines, total = await _synthesize_lines(
+                job, config, line_plan, active,
+                is_cancelled=is_cancelled, update_progress=update_progress,
             )
-        except ProviderUnavailable as exc:
-            raise RuntimeError(str(exc)) from exc
-        except ValueError as exc:
-            raise RuntimeError(f"配音参数无效：{exc}") from exc
+        else:
+            lines = []
+            try:
+                result = await active.synthesize(
+                    text,
+                    config.get("voice") or default_voice(),
+                    config.get("rate") or "+0%",
+                    config.get("pitch") or "+0Hz",
+                    config.get("volume") or "+0%",
+                    progress_callback=update_progress,
+                    cancel_callback=is_cancelled,
+                )
+            except ProviderUnavailable as exc:
+                raise RuntimeError(str(exc)) from exc
+            except ValueError as exc:
+                raise RuntimeError(f"配音参数无效：{exc}") from exc
+            audio = result.audio
+            audio_format = getattr(result, "audio_format", None)
 
         if is_cancelled():
             return
@@ -1723,7 +2203,7 @@ async def run_job(job_id: str, provider=None) -> None:
         # 扩展名跟随 Provider 声明的真实容器（Edge-TTS=mp3，离线引擎可能是 wav）。
         # 写死 .mp3 会让 ffprobe 实测出的时长与文件格式对不上，播放器与
         # 后续整集合成都会受影响。
-        suffix, mime_type = audio_container(getattr(result, "audio_format", None))
+        suffix, mime_type = audio_container(audio_format)
         filename = f"voice_{uuid.uuid4().hex[:12]}{suffix}"
         # 目标位置由存储抽象解析（相对 key 形态与重构前完全一致），
         # 业务层不再自己拼 projects_dir()，迁到对象存储时无需改这里。
@@ -1732,7 +2212,8 @@ async def run_job(job_id: str, provider=None) -> None:
         )
         path = asset_service.media_storage().path(rel_path)
         voice, measured = _save_version(
-            db, job, config, path, filename, result.audio, mime_type=mime_type
+            db, job, config, path, filename, audio, mime_type=mime_type,
+            lines=lines or None,
         )
 
         db.expire_all()
@@ -1742,9 +2223,17 @@ async def run_job(job_id: str, provider=None) -> None:
         job.result_asset_id = voice.asset_id
         job.status = "completed"
         job.progress = 100
+        line_hint = f"，{len(lines)} 行" if lines else ""
+        fallback_hint = ""
+        if lines:
+            fallback_count = sum(1 for item in lines if item.get("fallback_reason"))
+            if fallback_count:
+                # 显式降级：把「有几行回退了默认音色」写进阶段文案，不静默
+                fallback_hint = f"，{fallback_count} 行回退默认音色"
         if measured:
             job.progress_message = (
-                f"配音完成（版本 {voice.version}，实测时长 {measured:.2f} 秒）"
+                f"配音完成（版本 {voice.version}，实测时长 {measured:.2f} 秒"
+                f"{line_hint}{fallback_hint}）"
             )
         else:
             job.progress_message = (

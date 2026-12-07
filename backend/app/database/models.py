@@ -309,6 +309,7 @@ class ShotVoice(Base):
     volume: Mapped[str] = mapped_column(String(20), default="+0%")
     #: 真实时长（秒），由 ffprobe 实测；探测失败时为 None，绝不猜测
     duration: Mapped[float | None] = mapped_column(Float, nullable=True)
+    lines_json: Mapped[str] = mapped_column(Text, default="[]", server_default="'[]'", nullable=False)
     #: 是否被人工选为最终配音（同一 Shot 内唯一）
     is_selected: Mapped[bool] = mapped_column(default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
