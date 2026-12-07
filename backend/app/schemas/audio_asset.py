@@ -14,3 +14,13 @@ class AudioAssetOut(AssetOut):
 
     file_size: int | None = None
     is_audio: bool = True
+
+
+class SfxAssetOut(AudioAssetOut):
+    """音效（SFX）素材的对外结构。
+
+    * ``tags``：服务端解析出的标签列表，镜头 ``sfx_tags`` 就是按这些
+      标签在音效库里做命中匹配（见 ``app.services.sfx_service``）。
+    """
+
+    tags: list[str] = []

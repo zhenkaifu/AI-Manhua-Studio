@@ -14,6 +14,7 @@
 """
 
 import json
+import re
 import struct
 import uuid
 from pathlib import Path
@@ -57,6 +58,15 @@ AUDIO_EXT_BY_MIME = {
 
 #: 背景音乐类素材的 ``Asset.asset_type`` 取值，供整集导出下拉选择。
 BGM_ASSET_TYPE = "bgm"
+
+#: 音效（SFX）素材的 ``Asset.asset_type`` 取值（T16）。音效与 BGM 共用音频
+#: 上传通道，但语义不同：BGM 是整集铺底音乐（按 id 引用），音效按**标签**
+#: 被镜头 ``sfx_tags`` 命中（见 ``app.services.sfx_service``）。
+SFX_ASSET_TYPE = "sfx"
+
+#: 音效标签 token：与 ``episode_service.normalize_sfx_tags`` 同一口径
+#:（小写英文短标签，字母开头，字母数字下划线，最长 32 字符）。
+_SFX_TAG_TOKEN_RE = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
 
 #: 音频素材的默认子目录（``data/projects/<project_id>/audio``）。
 AUDIO_SUBDIR = "audio"
@@ -155,9 +165,73 @@ def _serialize(a: Asset) -> dict:
 def _audio_out(a: Asset) -> dict:
     """音频素材的对外结构：在通用字段上补 ``file_size``（读不到就不给）。"""
     data = _serialize(a)
-    path = resolve_asset_file(a, require_exists=False)
+    try:
+        path = resolve_asset_file(a, require_exists=False)
+    except HTTPException:
+        path = None
     data["file_size"] = media_storage().size(path) if path is not None else None
     data["is_audio"] = is_audio_asset(a)
+    return data
+
+
+def parse_sfx_tags(raw: object) -> list[str]:
+    """把音效标签归一化为小写英文短标签数组（去重、保序）。
+
+    接受逗号 / 空白分隔的字符串，或字符串数组（上传表单与内部调用两种形态）。
+    口径与 ``episode_service.normalize_sfx_tags`` 一致：非法标签给中文 422，
+    **绝不**静默丢弃——标签是镜头 ``sfx_tags`` 的命中依据，写错等于这个音效
+    永远匹配不上任何镜头。
+    """
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        tokens: list = [t for t in re.split(r"[,，\s]+", raw) if t]
+    elif isinstance(raw, (list, tuple)):
+        tokens = list(raw)
+    else:
+        raise HTTPException(status_code=422, detail="音效标签必须是字符串或数组")
+    tags: list[str] = []
+    for index, token in enumerate(tokens, start=1):
+        if not isinstance(token, str):
+            raise HTTPException(
+                status_code=422, detail=f"第 {index} 个音效标签必须是字符串"
+            )
+        value = token.strip().lower()
+        if not value:
+            continue
+        if not _SFX_TAG_TOKEN_RE.match(value):
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    f"第 {index} 个音效标签「{token}」非法，"
+                    "只能是小写英文短标签（如 rain、door、footstep）"
+                ),
+            )
+        if value not in tags:
+            tags.append(value)
+    return tags
+
+
+def sfx_tags_of(asset: Asset | None) -> list[str]:
+    """读出音效素材登记的标签列表。
+
+    音效标签存放在 ``Asset.prompt`` 列（逗号分隔，写入时已经过
+    :func:`parse_sfx_tags` 校验）。读取端对损坏内容按空标签兜底——解析不到
+    标签的素材不会被任何镜头命中，会在解析结果里显式 ``missing``，
+    不会静默假装命中。
+    """
+    if asset is None or not asset.prompt:
+        return []
+    try:
+        return parse_sfx_tags(asset.prompt)
+    except HTTPException:
+        return []
+
+
+def _sfx_out(a: Asset) -> dict:
+    """音效素材的对外结构：音频字段之外补 ``tags``（解析出的标签列表）。"""
+    data = _audio_out(a)
+    data["tags"] = sfx_tags_of(a)
     return data
 
 
@@ -251,11 +325,13 @@ async def save_audio_upload(
     *,
     subdir: str = AUDIO_SUBDIR,
     asset_type: str = BGM_ASSET_TYPE,
+    prompt: str | None = None,
 ) -> dict:
-    """保存项目内音频素材（整集导出的 BGM），登记为 ``Asset`` 后返回。
+    """保存项目内音频素材（BGM / SFX），登记为 ``Asset`` 后返回。
 
-    校验顺序：类型白名单 → 大小上限 → 非空 → 路径安全 → 落盘 → 入库。
-    任何一步失败都抛可操作的中文错误，**绝不**留下半截文件或空记录。
+    校验顺序：类型白名单 → 大小上限 → 非空 → 路径安全 → 落盘 → 单次事务入库。
+    任何一步失败都抛可操作的中文错误；若数据库提交失败则自动回滚并删除
+    已落盘文件，**绝不**留下半截记录或孤儿文件。
     """
     mime = _clean_mime(file.content_type)
     if mime not in settings.allowed_audio_types:
@@ -273,7 +349,7 @@ async def save_audio_upload(
 
     ext = AUDIO_EXT_BY_MIME[mime]
     # 用户原始文件名一律丢弃：只保留服务端生成的唯一名称与白名单后缀。
-    rel_path, _ = _store_upload(project_id, subdir, data, ext)
+    rel_path, target = _store_upload(project_id, subdir, data, ext)
 
     asset = Asset(
         project_id=project_id,
@@ -282,11 +358,51 @@ async def save_audio_upload(
         mime_type=mime,
         width=None,
         height=None,
+        prompt=prompt,
     )
     db.add(asset)
-    db.commit()
-    db.refresh(asset)
+    try:
+        db.commit()
+        db.refresh(asset)
+    except Exception:
+        db.rollback()
+        storage = media_storage()
+        try:
+            if storage.exists(target):
+                storage.delete(target)
+        except Exception:
+            pass
+        raise
     return _audio_out(asset)
+
+
+async def save_sfx_upload(
+    db: Session,
+    project_id: str,
+    file: UploadFile,
+    *,
+    tags: object = None,
+    subdir: str = AUDIO_SUBDIR,
+) -> dict:
+    """保存音效（SFX）素材：复用音频上传通道，登记 ``asset_type="sfx"``。
+
+    与 BGM 上传共用同一套校验（类型白名单 / 大小 / 非空 / 路径安全 / 落盘），
+    把归一化后的 ``tags`` 作为 ``prompt`` 透传给 :func:`save_audio_upload`，
+    在单次事务内一次性写入 ``Asset``。标签非法时在落盘**之前**给中文 422，
+    数据库提交失败时自动回滚并清理已落盘文件，绝不留下无标签孤儿素材。
+    """
+    parsed_tags = parse_sfx_tags(tags)
+    prompt = ",".join(parsed_tags) if parsed_tags else None
+    result = await save_audio_upload(
+        db,
+        project_id,
+        file,
+        subdir=subdir,
+        asset_type=SFX_ASSET_TYPE,
+        prompt=prompt,
+    )
+    asset = db.get(Asset, result["id"])
+    return _sfx_out(asset) if asset is not None else {**result, "tags": parsed_tags}
 
 
 # ------------------------------------------------------------------ 查询
@@ -315,11 +431,31 @@ def list_audio_assets(db: Session, project_id: str) -> list[dict]:
             Asset.project_id == project_id,
             Asset.mime_type.like("audio/%"),
             Asset.asset_type != "shot_voice",
+            # 音效（sfx）虽然也是音频，但语义是按标签被镜头引用的素材，
+            # 混进 BGM 下拉框只会让人误把雨声当背景音乐。
+            Asset.asset_type != SFX_ASSET_TYPE,
         )
         .order_by(Asset.created_at.desc(), Asset.id.desc())
         .all()
     )
     return [_audio_out(a) for a in rows]
+
+
+def list_sfx_assets(db: Session, project_id: str) -> list[dict]:
+    """项目内登记的音效（SFX）素材（新上传的在前）。
+
+    只列 ``asset_type="sfx"`` 的记录；BGM 与逐句配音都不属于音效库。
+    """
+    rows = (
+        db.query(Asset)
+        .filter(
+            Asset.project_id == project_id,
+            Asset.asset_type == SFX_ASSET_TYPE,
+        )
+        .order_by(Asset.created_at.desc(), Asset.id.desc())
+        .all()
+    )
+    return [_sfx_out(a) for a in rows]
 
 
 def get_asset(db: Session, asset_id: str) -> Asset:
@@ -423,6 +559,7 @@ __all__ = [
     "AUDIO_SUBDIR",
     "BGM_ASSET_TYPE",
     "EXT_BY_MIME",
+    "SFX_ASSET_TYPE",
     "delete_asset",
     "get_asset",
     "get_asset_file",
@@ -430,11 +567,15 @@ __all__ = [
     "link_reference",
     "list_assets",
     "list_audio_assets",
+    "list_sfx_assets",
     "media_path",
     "media_relative",
     "media_storage",
+    "parse_sfx_tags",
     "resolve_asset_file",
     "safe_media_path",
     "save_audio_upload",
+    "save_sfx_upload",
     "save_upload",
+    "sfx_tags_of",
 ]
