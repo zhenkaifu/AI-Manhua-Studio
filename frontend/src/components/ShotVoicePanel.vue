@@ -70,6 +70,10 @@ const previewUrl = ref('');
 const previewVoice = ref('');
 let previewAudio = null;
 let timer = null;
+let pollInFlight = false;
+let unmounted = false;
+let shotRequestSeq = 0;
+let timingRequestSeq = 0;
 
 const STATUS_LABEL = {
   pending: '排队中',
@@ -265,34 +269,45 @@ function applyDefaultVoice() {
 }
 
 async function loadShot(silent = false) {
-  if (!props.shotId) return;
+  const shotId = props.shotId;
+  const seq = ++shotRequestSeq;
+  if (!shotId) return false;
   if (!silent) loading.value = true;
   try {
-    shotData.value = await api.shotVoices(props.shotId);
+    const fresh = await api.shotVoices(shotId);
+    if (unmounted || shotId !== props.shotId || seq !== shotRequestSeq) return false;
+    shotData.value = fresh;
     if (!draft.value.voice) {
       draft.value.voice = shotData.value.default_voice || '';
     }
     applyDefaultVoice();
     if (!silent) error.value = '';
+    return true;
   } catch (e) {
-    if (!silent) error.value = e.message;
+    if (!silent && !unmounted && shotId === props.shotId && seq === shotRequestSeq) error.value = e.message;
+    return false;
   } finally {
-    loading.value = false;
+    if (shotId === props.shotId && seq === shotRequestSeq) loading.value = false;
   }
 }
 
 /** 读取后端实测的「配音时长 ↔ 镜头时长」对齐情况（不估算、不缓存假值）。 */
 async function loadTiming() {
-  if (!props.shotId) return;
+  const shotId = props.shotId;
+  const seq = ++timingRequestSeq;
+  if (!shotId) return;
   timingLoading.value = true;
   try {
-    timing.value = await api.shotVoiceTiming(props.shotId);
+    const fresh = await api.shotVoiceTiming(shotId);
+    if (unmounted || shotId !== props.shotId || seq !== timingRequestSeq) return;
+    timing.value = fresh;
     timingError.value = '';
   } catch (e) {
+    if (unmounted || shotId !== props.shotId || seq !== timingRequestSeq) return;
     timing.value = null;
     timingError.value = e.message;
   } finally {
-    timingLoading.value = false;
+    if (shotId === props.shotId && seq === timingRequestSeq) timingLoading.value = false;
   }
 }
 
@@ -457,6 +472,7 @@ async function cancelJob() {
     await api.cancelVoiceJob(activeJob.value.id);
     notice.value = '已请求停止配音，进行中的合成会尽快中断。';
     await loadShot(true);
+    emit('refresh');
   } catch (e) {
     error.value = e.message;
   } finally {
@@ -473,6 +489,7 @@ async function retryJob() {
     await api.retryVoiceJob(job.id);
     notice.value = '已重新排队，冻结参数保持不变。';
     await loadShot(true);
+    emit('refresh');
   } catch (e) {
     error.value = e.message;
   } finally {
@@ -539,6 +556,7 @@ watch(
   () => props.shotId,
   () => {
     releasePreview();
+    syncedDialogue = props.dialogue;
     shotData.value = null;
     timing.value = null;
     timingError.value = '';
@@ -553,20 +571,69 @@ watch(
   }
 );
 
+/**
+ * 父级（步骤 1 / 步骤 2 的抽屉）改了这一镜的台词后，本面板必须立刻对齐。
+ *
+ * 为什么需要：面板会在挂载时读一次 :shot-id 对应的台词快照并放进 ``dialogue``，
+ * 若不在父级数据变化时同步，作者在抽屉里看到的仍是**旧台词**，接着点「生成」
+ * 就会用旧台词配音——产物与界面显示不一致，且没有任何报错可追。
+ *
+ * 安全边界：
+ *   1. 用户已经在「台词」输入框里手写的内容（``draft.text``）**绝不覆盖**；
+ *   2. 只有 ``shotId`` 未变（同一条镜头被刷新）时才同步，切镜头仍由上面的 watch 负责；
+ *   3. 同时重取一次后端快照，让占位文案（default_text）与实测陈述保持最新。
+ */
+let syncedDialogue = props.dialogue;
+watch(
+  () => [props.shotId, props.dialogue],
+  ([shotId, nextDialogue]) => {
+    if (unmounted) return;
+    if (shotId !== props.shotId) return; // 切镜头由 shotId 的 watch 统一复位
+    if (nextDialogue === syncedDialogue) return;
+    syncedDialogue = nextDialogue;
+    if (draft.value.text) return; // 手写台词优先，不能因为刷新而丢
+    loadShot(true);
+  }
+);
+
 onMounted(async () => {
   await Promise.all([loadConfig(), loadVoices()]);
+  if (unmounted) return;
   await Promise.all([loadShot(), loadTiming()]);
-  // 只有存在进行中任务时才轮询，避免无意义请求；任务结束后自动停止
+  if (unmounted) return;
+  // 只有存在进行中任务时才轮询，避免无意义请求；任务结束后自动停止并通知父级同步状态
   timer = setInterval(async () => {
-    if (api.isJobActive(activeJob.value) || api.isJobActive(lastJob.value)) {
-      await loadShot(true);
+    if (unmounted || pollInFlight) return;
+    const wasActive = api.isJobActive(activeJob.value) || api.isJobActive(lastJob.value);
+    if (!wasActive) return;
+    const shotId = props.shotId;
+    if (!shotId) return;
+    const beforeId =
+      activeJob.value?.id || (api.isJobActive(lastJob.value) ? lastJob.value?.id : '') || '';
+    pollInFlight = true;
+    try {
+      const ok = await loadShot(true);
+      if (unmounted || !ok || shotId !== props.shotId) return;
       await loadTiming();
+      if (unmounted || shotId !== props.shotId) return;
+      const stillActive = api.isJobActive(activeJob.value) || api.isJobActive(lastJob.value);
+      const afterId =
+        activeJob.value?.id || (api.isJobActive(lastJob.value) ? lastJob.value?.id : '') || '';
+      if (!stillActive || (beforeId && afterId !== beforeId)) {
+        emit('refresh');
+      }
+    } finally {
+      pollInFlight = false;
     }
   }, 2500);
 });
 
 onBeforeUnmount(() => {
-  clearInterval(timer);
+  unmounted = true;
+  if (timer !== null) {
+    clearInterval(timer);
+    timer = null;
+  }
   releasePreview();
 });
 </script>

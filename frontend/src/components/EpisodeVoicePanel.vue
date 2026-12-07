@@ -121,6 +121,10 @@ const VOICE_PRESETS = [
 ];
 const activePreset = ref('');
 let timer = null;
+let pollInFlight = false;
+let unmounted = false;
+let loadSeq = 0;
+let missingSeq = 0;
 let previewAudio = null;
 
 const STATUS_LABEL = {
@@ -276,24 +280,30 @@ async function loadVoices() {
 }
 
 async function load(silent = false) {
-  if (!props.episodeId) {
+  const episodeId = props.episodeId;
+  const seq = ++loadSeq;
+  if (!episodeId) {
     data.value = null;
-    return;
+    return false;
   }
   if (!silent) loading.value = true;
   try {
-    data.value = await api.episodeVoices(props.episodeId);
+    const fresh = await api.episodeVoices(episodeId);
+    if (unmounted || episodeId !== props.episodeId || seq !== loadSeq) return false;
+    data.value = fresh;
     if (!draft.value.voice && data.value.default_voice) {
       draft.value.voice = data.value.default_voice;
     }
     if (!silent) error.value = '';
+    return true;
   } catch (e) {
-    if (!silent) {
+    if (!silent && !unmounted && episodeId === props.episodeId && seq === loadSeq) {
       error.value = e.message;
       emit('error', e.message);
     }
+    return false;
   } finally {
-    loading.value = false;
+    if (episodeId === props.episodeId && seq === loadSeq) loading.value = false;
   }
 }
 
@@ -369,6 +379,7 @@ async function selectVersion(shot, voice) {
     mixMap.value = {};
     stopMix();
     await load(true);
+    loadMissing(true);
     emit('refresh');
   } catch (e) {
     error.value = e.message;
@@ -384,6 +395,8 @@ async function cancel(shot) {
     await api.cancelVoiceJob(shot.active_job.id);
     notice.value = `镜头 ${shot.shot_index} 已请求停止配音。`;
     await load(true);
+    loadMissing(true);
+    emit('refresh');
   } catch (e) {
     error.value = e.message;
   } finally {
@@ -401,6 +414,8 @@ async function retry(shot) {
     await api.retryVoiceJob(job.id);
     notice.value = `镜头 ${shot.shot_index} 已重新排队，冻结参数保持不变。`;
     await load(true);
+    loadMissing(true);
+    emit('refresh');
   } catch (e) {
     error.value = e.message;
   } finally {
@@ -554,19 +569,24 @@ function onParamEdited() {
 
 /** 第一步（T6）：导出前缺配音体检。只读接口，不改任何记录。 */
 async function loadMissing(silent = false) {
-  if (!props.episodeId) {
+  const episodeId = props.episodeId;
+  const seq = ++missingSeq;
+  if (!episodeId) {
     missing.value = null;
     return;
   }
   if (!silent) missingBusy.value = true;
   try {
-    missing.value = await api.missingVoices(props.episodeId);
+    const fresh = await api.missingVoices(episodeId);
+    if (unmounted || episodeId !== props.episodeId || seq !== missingSeq) return;
+    missing.value = fresh;
     if (!silent) error.value = '';
   } catch (e) {
+    if (unmounted || episodeId !== props.episodeId || seq !== missingSeq) return;
     missing.value = null;
     if (!silent) error.value = `缺配音检查失败：${e.message}`;
   } finally {
-    missingBusy.value = false;
+    if (episodeId === props.episodeId && seq === missingSeq) missingBusy.value = false;
   }
 }
 
@@ -836,29 +856,46 @@ watch(
 
 onMounted(async () => {
   await Promise.all([loadConfig(), loadVoices()]);
+  if (unmounted) return;
   await load();
+  if (unmounted) return;
   // 缺音体检与配音状态并行：进阶段就告诉作者「导出会缺哪些镜头的声音」
   loadMissing(true);
   // 只在存在进行中任务时轮询：配音阶段没有数字进度，只需刷新真实阶段文本
   timer = setInterval(async () => {
-    if (!activeShots.value.length) return;
-    const before = activeShots.value.length;
-    await load(true);
-    // 任务刚真正结束：缺音清单必须跟着刷新，否则补配按钮与逐镜状态会停在旧结论上
-    if (!activeShots.value.length && before) {
-      mixMap.value = {};
-      loadMissing(true);
+    if (unmounted || pollInFlight || !activeShots.value.length) return;
+    const episodeId = props.episodeId;
+    const beforeIds = activeShots.value.map((s) => s.active_job?.id).filter(Boolean);
+    if (!episodeId || !beforeIds.length) return;
+    pollInFlight = true;
+    try {
+      const ok = await load(true);
+      if (unmounted || !ok || episodeId !== props.episodeId) return;
+      const afterIdSet = new Set(activeShots.value.map((s) => s.active_job?.id).filter(Boolean));
+      const finishedAny = beforeIds.some((id) => !afterIdSet.has(id));
+      // 只要有任一进行中任务结束（完成/失败/取消），同步刷新缺音清单并通知父级更新步骤 1 徽章与进度
+      if (finishedAny) {
+        mixMap.value = {};
+        loadMissing(true);
+        emit('refresh');
+      }
+    } finally {
+      pollInFlight = false;
     }
   }, 2500);
 });
 
 onBeforeUnmount(() => {
-  clearInterval(timer);
+  unmounted = true;
+  if (timer !== null) {
+    clearInterval(timer);
+    timer = null;
+  }
   releasePreview();
   stopMix();
 });
 
-defineExpose({ load });
+defineExpose({ load, loadMissing });
 </script>
 
 <template>

@@ -852,3 +852,427 @@ test('其余 4 步与 API_STAGES 全量未受影响（零回归）', () => {
   assert.equal(stageMeta(99).id, 1, '未知 stage 必须安全回退首个阶段');
   assert.equal(stepOfStage(99).step, 1, '未知 stage 必须安全回退第一步');
 });
+/**
+ * T13 · 分镜制作双子步骤的「组件接线」契约测试（静态结构断言，无 DOM / 无网络）。
+ *
+ * 运行方式：
+ *     node --test frontend/src/components/stages/storyboardWorkspace.test.mjs
+ *
+ * 为什么需要它：
+ *     纯函数测试只能证明「口径正确」，证明不了「组件真的按口径渲染」。
+ *     T13 的目标是把「整集配音工作台 + 单镜配音面板」从分镜编辑页里拆成
+ *     「步骤 1 · 分镜镜头 → 步骤 2 · 角色配音」两个有序子步骤；一旦后续改动
+ *     把两个模块重新混回同一屏、把剧集选择器复制成两份、或偷偷丢掉未保存
+ *     防呆，用户就会重新掉进「1500 行配音工作台挡住生成分镜按钮」的坑里。
+ *     这里对 StoryboardStage.vue 做最小静态检查，锁死下面这些结构性事实：
+ *       1. 消费 storyboardWorkspace.js 的纯函数（不自己拼配音口径）；
+ *       2. 有序双子步骤切换栏 + sessionStorage 持久化；
+ *       3. 步骤 1 中 EpisodeVoicePanel / ShotVoicePanel 都不直接渲染；
+ *       4. 步骤 2 复用 EpisodeVoicePanel 并隐藏重复剧集选择器，
+ *          单镜精调 ShotVoicePanel 只放在右侧抽屉里；
+ *       5. 切换步骤前的未保存防呆 + defineExpose({ save }) 仍在；
+ *       6. 配音总览失败不阻塞分镜编辑（降级文案可见）。
+ */
+
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+
+const STAGE_FILE = fileURLToPath(new URL('./StoryboardStage.vue', import.meta.url));
+const stageSource = readFileSync(STAGE_FILE, 'utf8');
+
+/** 取 <template> 区段源码（不含 <script> / <style>，避免注释与样式误命中）。 */
+function templateBlock(source) {
+  const start = source.indexOf('<template>');
+  const end = source.lastIndexOf('</template>');
+  assert.ok(start >= 0 && end > start, 'StoryboardStage.vue 缺少 <template> 区段');
+  return source.slice(start, end);
+}
+const template = templateBlock(stageSource);
+
+// ------------------------------------------------------------ script 接线
+
+test('StoryboardStage：从 storyboardWorkspace.js 引入全部纯函数口径', () => {
+  for (const fn of [
+    'STORYBOARD_TABS',
+    'resolveStoryboardTab',
+    'summarizeStoryboardVoiceProgress',
+    'buildShotVoiceLinkMap',
+    'isShotDraftDirty',
+    'resolveVoiceJumpTarget',
+    'normalizeShotVoiceLink',
+  ]) {
+    assert.match(
+      stageSource,
+      new RegExp(`\\b${fn}\\b`),
+      `StoryboardStage.vue 未使用 ${fn}，会把配音口径重新散落到模板里`
+    );
+  }
+  assert.match(stageSource, /from '\.\/storyboardWorkspace\.js'/);
+});
+
+test('StoryboardStage：子步骤状态与 sessionStorage 持久化', () => {
+  assert.match(stageSource, /const activeTab = ref\('shots'\)/, '默认子步骤必须是步骤 1');
+  assert.match(stageSource, /storyboard-tab:/, '缺少子步骤持久化键前缀');
+  assert.match(stageSource, /sessionStorage\.setItem/, '缺少 sessionStorage 写入');
+  assert.match(stageSource, /sessionStorage\.getItem/, '缺少 sessionStorage 读取');
+  // try/catch 容错：无痕模式下 sessionStorage 会抛错，不能连累分镜编辑
+  assert.match(stageSource, /catch\s*\{[\s\S]{0,120}\}/, 'sessionStorage 读写必须容错');
+  assert.match(stageSource, /resolveStoryboardTab\(\{/, '落点必须经 resolveStoryboardTab 计算');
+});
+
+test('StoryboardStage：未保存防呆 + defineExpose({ save })', () => {
+  assert.match(stageSource, /isShotDraftDirty\(/, '缺少未保存改动检测');
+  assert.match(stageSource, /await save\(\)/, '切步骤前必须能自动保存未保存镜头');
+  assert.match(stageSource, /defineExpose\(\{\s*save\s*\}\)/, 'WorkspaceView 依赖 stageRef.save()');
+  // save() 契约（与 WorkspaceView「审批并进入下一阶段」对齐）：
+  //   - 步骤 2 没有分镜草稿可写 → 安全返回 true，不得抛出阻断审批；
+  //   - 步骤 1 且本集 0 镜头 → 同样安全返回（与旧版行为一致）；
+  //   - 正常路径必须真的写库，且写库失败必须向上抛出（静默吞错 = 假通过审批）。
+  const saveBody = stageSource.slice(stageSource.indexOf('async function save()'), stageSource.indexOf('async function goTab'));
+  assert.ok(saveBody.length > 0, '找不到 save() 实现');
+  assert.match(saveBody, /activeTab\.value !== 'shots'\) return true/, 'save() 在步骤 2 必须安全返回 true，不得阻断审批');
+  assert.match(saveBody, /api\.updateShotProduction/, 'save() 必须真的写回镜头');
+  assert.match(saveBody, /throw e/, '保存失败必须向上抛出，让 WorkspaceView 中止审批');
+  // 审批会触发整页刷新：所有改过未保存的镜头必须一并落库，不能只救当前选中的那条
+  assert.match(saveBody, /dirtyShotIds/, 'save() 必须覆盖全部脏镜头，否则审批刷新会静默丢失其它镜头的改动');
+});
+
+test('StoryboardStage：基线按镜头分键，切换镜头不得洗白未保存改动', () => {
+  // 单份基线的致命缺陷：改完镜头 A 点镜头 B，基线被 B 覆盖；切回 A 时又把
+  // 已编辑内容当成新基线 → isShotDraftDirty 永远 false → 步骤 2 拿旧台词配音。
+  assert.match(stageSource, /const baselines = ref\(\{\}\)/, '基线必须是按 shot.id 分键的快照字典');
+  assert.match(stageSource, /snapshotBaselines/, '缺少基线整体重建函数');
+  assert.match(stageSource, /baselines\.value\[selected\.value\.id\]/, '脏检测必须读当前镜头自己的基线');
+  // watch(selectedId) 只允许刷新资产关联，绝不允许重建基线
+  const watchBlock = stageSource.slice(stageSource.indexOf('watch(selectedId'), stageSource.indexOf('defineExpose'));
+  assert.ok(watchBlock.length > 0, '找不到 watch(selectedId) 区段');
+  assert.doesNotMatch(watchBlock, /snapshotBaselines|baselines\.value\s*=/, '切换镜头时重建基线会把未保存改动误判为已保存');
+  // 基线只能随「镜头数据从服务器重取」重建：load / reloadShots 各一次
+  const rebuilds = stageSource.match(/snapshotBaselines\(\)/g) || [];
+  assert.ok(rebuilds.length >= 3, 'load/reloadShots/函数定义处都应出现 snapshotBaselines');
+});
+
+test('StoryboardStage：离开步骤 1 前自动保存全部脏镜头（不止当前选中）', () => {
+  const goTabBody = stageSource.slice(stageSource.indexOf('async function goTab'), stageSource.indexOf('async function jumpToVoice'));
+  assert.ok(goTabBody.length > 0, '找不到 goTab() 实现');
+  assert.match(goTabBody, /dirtyShotIds\.value\.length/, '切步骤必须检查全部脏镜头，而不是只看当前选中');
+  assert.match(goTabBody, /await save\(\)/, '存在脏镜头时必须自动保存后再切换');
+  assert.match(goTabBody, /return false/, '保存失败必须留在步骤 1（不带旧台词进配音）');
+  // 镜头列表必须给脏镜头可见标记，否则作者不知道哪些改动还没落库
+  assert.match(template, /dirtyShotIdSet\.has\(shot\.id\)/, '镜头列表缺少「未保存」标记');
+});
+
+test('StoryboardStage：单镜精调抽屉只在切换步骤 2 成功后打开', () => {
+  const jumpBody = stageSource.slice(stageSource.indexOf('async function jumpToVoice'), stageSource.indexOf('async function jumpToShot'));
+  assert.ok(jumpBody.length > 0, '找不到 jumpToVoice() 实现');
+  assert.match(jumpBody, /resolveVoiceJumpTarget\(/, '跳转前必须校验目标镜头仍存在');
+  const switchAt = jumpBody.indexOf("await goTab('voices')");
+  const drawerAt = jumpBody.indexOf('openVoiceDrawer(target)');
+  assert.ok(switchAt >= 0 && drawerAt > switchAt, '抽屉必须在 goTab 成功（含自动保存）之后打开，否则拿到的是保存前的旧台词');
+  assert.match(jumpBody, /if \(!ok\) return/, '保存失败时不得继续切步骤/开抽屉');
+});
+
+test('StoryboardStage：配音总览失败降级，不阻塞分镜编辑', () => {
+  assert.match(stageSource, /episodeVoiceData = ref\(null\)/, '配音总览默认必须是 null');
+  assert.match(stageSource, /loadVoiceData/, '缺少独立的配音总览加载函数');
+  assert.match(stageSource, /voiceLoadError/, '缺少配音总览失败原因');
+  assert.match(stageSource, /配音状态暂不可用/, '失败时必须有可操作的中文提示');
+  // load() 中配音总览必须在分镜数据之后独立调用，而不是包在同一个 try 里
+  const loadBody = stageSource.slice(stageSource.indexOf('async function load()'), stageSource.indexOf('async function reloadShots'));
+  assert.ok(loadBody.length > 0, '找不到 load() 实现');
+  assert.match(loadBody, /await loadVoiceData\(\)/, 'load() 末尾必须加载配音总览');
+});
+
+// ------------------------------------------------------------ template 结构
+
+test('StoryboardStage：顶部只有唯一剧集选择器', () => {
+  const selects = template.match(/<select\b[^>]*@change="onEpisodeChange"/g) || [];
+  assert.equal(selects.length, 1, `模板里出现了 ${selects.length} 个剧集选择器，必须只有 1 个`);
+  assert.match(stageSource, /emit\('select-episode', event\.target\.value\)/, '剧集切换必须向上 emit');
+  // 步骤 2 内嵌时必须隐藏重复的剧集选择器
+  assert.match(template, /:show-episode-selector="false"/, 'EpisodeVoicePanel 必须隐藏重复剧集选择器');
+});
+
+test('StoryboardStage：有序双子步骤切换栏（步骤 1 → 步骤 2）', () => {
+  assert.match(template, /class="storyboard-substeps"/, '缺少子步骤切换栏');
+  assert.match(template, /v-for="\(tab, index\) in STORYBOARD_TABS"/, '切换栏必须由 STORYBOARD_TABS 渲染');
+  assert.match(template, /class="substep-arrow"/, '缺少步骤之间的顺序箭头');
+  assert.match(template, /@click="goTab\(tab\.key\)"/, '子步骤必须可点击切换');
+  assert.match(template, /voiceProgress\.shotsTabBadge/, '步骤 1 徽章必须来自 summarizeStoryboardVoiceProgress');
+  assert.match(template, /voiceProgress\.voicesTabBadge/, '步骤 2 徽章必须来自 summarizeStoryboardVoiceProgress');
+  // 顺序：步骤 1 标签出现在步骤 2 标签之前（由纯函数数据驱动，这里再做一次兜底断言）
+  assert.ok(
+    template.indexOf('STORYBOARD_TABS') < template.indexOf('class="storyboard-substeps"') + 400,
+    '子步骤切换栏结构异常'
+  );
+});
+
+test('StoryboardStage：步骤 1 不再并排渲染整集配音与单镜配音面板', () => {
+  const shotsBlock = template.slice(
+    template.indexOf("v-if=\"activeTab === 'shots'\""),
+    template.indexOf("<!-- ========================= 步骤 2")
+  );
+  assert.ok(shotsBlock.length > 0, '找不到步骤 1 区段');
+  assert.doesNotMatch(shotsBlock, /<EpisodeVoicePanel/, '步骤 1 不得再嵌整集配音工作台');
+  assert.doesNotMatch(shotsBlock, /<ShotVoicePanel/, '步骤 1 不得再嵌巨型单镜配音面板');
+  // 步骤 1 必须有：空状态主按钮、配音关联状态卡、下一步流转条
+  assert.match(shotsBlock, /生成 AI 分镜/, '无分镜时必须直接给出「生成 AI 分镜」主按钮');
+  assert.match(shotsBlock, /class="voice-link-card"/, '右侧详情底部必须是紧凑的配音关联状态卡');
+  assert.match(shotsBlock, /class="substep-next-bar"/, '步骤 1 底部缺少流转条');
+  assert.match(shotsBlock, /前往步骤 2 · 处理本镜配音/, '关联卡缺少前往步骤 2 的真实入口');
+  assert.match(shotsBlock, /步骤 2 单镜精调/, '关联卡缺少单镜精调入口');
+});
+
+test('StoryboardStage：镜头列表徽章读 buildShotVoiceLinkMap 归一化结果', () => {
+  assert.match(
+    stageSource,
+    /return voiceLinkMap\.value\[shot\.id\] \|\| normalizeShotVoiceLink\(shot\)/,
+    '徽章必须经归一化兜底（缺项按镜头自身字段归一化，不猜结论）'
+  );
+  assert.match(template, /class="voice-badge"/, '镜头列表缺少配音状态徽章');
+  assert.match(template, /data-tone="muted" title="配音总览暂不可用/, '配音总览失败时徽章不得伪造状态');
+  // 徽章文案来自纯函数枚举，模板只渲染 label
+  assert.ok(SHOT_VOICE_STATUS.ready.label && SHOT_VOICE_STATUS.unvoiced.label);
+  assert.match(stageSource, /linkFor\(/, '缺少单镜关联信息取数函数');
+});
+
+test('StoryboardStage：步骤 2 复用 EpisodeVoicePanel 并接全双向联动事件', () => {
+  const voicesBlock = template.slice(template.indexOf("<!-- ========================= 步骤 2"));
+  assert.match(voicesBlock, /<EpisodeVoicePanel/, '步骤 2 必须复用整集配音工作台');
+  assert.match(voicesBlock, /:focused-shot-id="voiceFocusShotId"/, '缺少跨步骤聚焦镜头');
+  assert.match(voicesBlock, /@edit-shot="jumpToShot"/, '缺少「编辑分镜」反跳');
+  assert.match(voicesBlock, /@open-shot-detail="openVoiceDrawer"/, '缺少单镜精调抽屉入口');
+  assert.match(voicesBlock, /@go-storyboard="goTab\('shots'\)"/, '缺少无分镜时的回流引导');
+  assert.match(voicesBlock, /@refresh="onVoiceMutated"/, '配音变更后必须同步刷新镜头时长与徽章');
+  // 单镜精调只允许出现在抽屉里
+  assert.ok(
+    template.indexOf('<ShotVoicePanel') > template.indexOf('class="voice-drawer-mask"'),
+    'ShotVoicePanel 必须位于步骤 2 的右侧抽屉内'
+  );
+  assert.match(template, /:show-episode-batch-button="false"/, '抽屉里不得重复整集批量配音主操作');
+  assert.match(template, /:show-back-to-shot-button="true"/, '抽屉里必须能一键跳回步骤 1');
+  assert.match(stageSource, /async function jumpToShot[\s\S]{0,220}resolveVoiceJumpTarget\(/, '反跳必须先校验目标镜头');
+});
+
+test('StoryboardStage：onVoiceMutated / 抽屉刷新都会重拉镜头与配音总览', () => {
+  const mutated = stageSource.slice(stageSource.indexOf('async function onVoiceMutated'), stageSource.indexOf('async function generate'));
+  assert.match(mutated, /reloadShots\(\)/, '配音变更后必须重拉镜头（时长写回）');
+  const reload = stageSource.slice(stageSource.indexOf('async function reloadShots'), stageSource.indexOf('async function save()'));
+  assert.match(reload, /notifyParent\s*=\s*true/, 'reloadShots 必须支持可选 notifyParent 参数以实现静默刷新');
+  assert.match(reload, /await loadVoiceData\(\)/, 'reloadShots 必须同步刷新配音总览');
+  assert.match(reload, /if\s*\(notifyParent\)\s*emit\('refresh'\)/, 'reloadShots 必须按 notifyParent 控制是否通知父级刷新');
+});
+
+test('StoryboardStage：从步骤 2 切回步骤 1 时静默刷新镜头与配音总览（防异步轮询脱节）', () => {
+  const goTabBody = stageSource.slice(stageSource.indexOf('async function goTab'), stageSource.indexOf('async function jumpToVoice'));
+  assert.ok(goTabBody.length > 0, '找不到 goTab() 实现');
+  assert.match(
+    goTabBody,
+    /prevTab === 'voices' && target === 'shots'/,
+    'goTab 必须识别从步骤 2（voices）切回步骤 1（shots）的路径'
+  );
+  assert.match(
+    goTabBody,
+    /await reloadShots\(\{\s*notifyParent:\s*false\s*\}\)/,
+    '从步骤 2 切回步骤 1 时必须静默刷新 shots 与 loadVoiceData，不向上 emit(refresh)'
+  );
+});
+
+test('StoryboardStage：步骤 2 工具栏「刷新配音状态」必须同时刷新父级状态与可见 EpisodeVoicePanel', () => {
+  assert.match(
+    template,
+    /@click="refreshVoiceStatus"[^>]*>刷新配音状态<\/button>/,
+    '步骤 2 工具栏「刷新配音状态」必须绑定到 refreshVoiceStatus'
+  );
+  assert.doesNotMatch(
+    template,
+    /@click="onVoiceMutated"[^>]*>刷新配音状态<\/button>/,
+    '「刷新配音状态」不得仅绑定 onVoiceMutated（会漏刷当前可见的 EpisodeVoicePanel）'
+  );
+  const refreshBody = stageSource.slice(
+    stageSource.indexOf('async function refreshVoiceStatus'),
+    stageSource.indexOf('async function generate')
+  );
+  assert.ok(refreshBody.length > 0, '找不到 refreshVoiceStatus() 实现');
+  assert.match(refreshBody, /await reloadShots\(/, 'refreshVoiceStatus 必须刷新父级镜头与配音总览');
+  assert.match(
+    refreshBody,
+    /voicePanelRef\.value\?\.load\?\.\(\)/,
+    'refreshVoiceStatus 必须调用 voicePanelRef.value?.load?.() 刷新当前可见的 EpisodeVoicePanel'
+  );
+});
+
+test('StoryboardStage：步骤 1 配音关联卡严禁拼出「— 秒」，且总览未加载时统一降级为「—」', () => {
+  const fmtBody = stageSource.slice(stageSource.indexOf('function fmtSeconds('), stageSource.indexOf('function readPersistedTab('));
+  assert.ok(fmtBody.length > 0, '找不到 fmtSeconds() 格式化函数');
+  assert.match(fmtBody, /text === '—' \? '—' : `\$\{text\} 秒`/, 'fmtSeconds 在未知值时不得拼接单位「秒」');
+
+  const cardStart = template.indexOf('<div class="voice-link-card">');
+  const cardEnd = template.indexOf('</div>\n        </section>', cardStart);
+  assert.ok(cardStart >= 0 && cardEnd > cardStart, '找不到步骤 1 右侧 voice-link-card 区段');
+  const cardBlock = template.slice(cardStart, cardEnd);
+
+  assert.doesNotMatch(cardBlock, /fmt\([^)]+\)\s*\+\s*' 秒'/, '不得直接把 fmt() 与「 秒」硬拼，否则未知值会渲染成「— 秒」');
+  assert.match(cardBlock, /voiceDataReady \? fmtSeconds\(linkFor\(selected\)\.voiceDuration\) : '—'/, '实测配音时长必须使用 fmtSeconds 并在未加载时显示「—」');
+  assert.match(cardBlock, /voiceDataReady \? fmtSeconds\(linkFor\(selected\)\.durationDelta\) : '—'/, '时长差值必须使用 fmtSeconds 并在未加载时显示「—」');
+  assert.match(
+    cardBlock,
+    /<dt>角色 \/ 拟用音色<\/dt><dd>\{\{\s*voiceDataReady \?[\s\S]*?: '—'\s*\}\}<\/dd>/,
+    'voiceDataReady=false 时角色/拟用音色必须显示「—」，不得误报「未关联角色 · 未配置音色」'
+  );
+  assert.match(
+    cardBlock,
+    /<dt>定稿配音版本<\/dt><dd>\{\{\s*voiceDataReady \?[\s\S]*?: '—'\s*\}\}<\/dd>/,
+    'voiceDataReady=false 时定稿配音版本必须显示「—」，不得误报「未定稿」'
+  );
+  assert.match(
+    cardBlock,
+    /v-if="voiceDataReady && linkFor\(selected\)\.needsSync"/,
+    'voiceDataReady=false 时不得展示 needsSync 提示'
+  );
+  assert.match(
+    cardBlock,
+    /v-else-if="voiceDataReady && linkFor\(selected\)\.hasDialogue === false"/,
+    'voiceDataReady=false 时不得展示「无台词」失真提示'
+  );
+});
+
+// ------------------------------------------------------------ 纯函数 & 组件口径一致
+
+test('组件徽章口径与纯函数输出一致（无分镜必然落回步骤 1）', () => {
+  // 组件落点来自 resolveStoryboardTab，这里用真实 payload 验证其与 summarize 的组合语义
+  const progression = summarizeStoryboardVoiceProgress([], null);
+  assert.equal(progression.shotsTabBadge, '待生成分镜');
+  assert.match(progression.voicesTabBadge, /需先制作分镜/);
+  const linkMap = buildShotVoiceLinkMap(null);
+  assert.deepEqual(linkMap, {}, '空 payload 必须得到空字典，组件才能兜底 normalizeShotVoiceLink');
+});
+
+test('组件依赖的脏检测口径：台词改动必然判定为未保存', () => {
+  const baseline = { id: 's1', dialogue: '旧台词', duration: 3, characters: ['林墨'] };
+  const current = { id: 's1', dialogue: '新台词', duration: 3, characters: ['林墨'] };
+  assert.equal(isShotDraftDirty(baseline, current), true);
+  assert.equal(isShotDraftDirty(baseline, { ...baseline, dialogue: ' 旧台词 \n' }), false);
+});
+
+// ------------------------------------------------ 异步配音轮询与双向同步闭环
+
+const EPISODE_VOICE_FILE = fileURLToPath(new URL('../EpisodeVoicePanel.vue', import.meta.url));
+const SHOT_VOICE_FILE = fileURLToPath(new URL('../ShotVoicePanel.vue', import.meta.url));
+const episodeVoiceSource = readFileSync(EPISODE_VOICE_FILE, 'utf8');
+const shotVoiceSource = readFileSync(SHOT_VOICE_FILE, 'utf8');
+
+test('EpisodeVoicePanel：异步轮询完成、取消与重试都必须上抛 refresh 事件', () => {
+  const cancelBody = episodeVoiceSource.slice(
+    episodeVoiceSource.indexOf('async function cancel('),
+    episodeVoiceSource.indexOf('async function retry(')
+  );
+  assert.ok(cancelBody.length > 0, '找不到 EpisodeVoicePanel.cancel()');
+  assert.match(cancelBody, /emit\('refresh'\)/, '取消配音后必须通知父级刷新步骤 1 徽章');
+
+  const retryBody = episodeVoiceSource.slice(
+    episodeVoiceSource.indexOf('async function retry('),
+    episodeVoiceSource.indexOf('async function generateAll(')
+  );
+  assert.ok(retryBody.length > 0, '找不到 EpisodeVoicePanel.retry()');
+  assert.match(retryBody, /emit\('refresh'\)/, '重试配音后必须通知父级刷新步骤 1 徽章');
+
+  const mountedBody = episodeVoiceSource.slice(
+    episodeVoiceSource.indexOf('onMounted('),
+    episodeVoiceSource.indexOf('onBeforeUnmount(')
+  );
+  assert.ok(mountedBody.length > 0, '找不到 EpisodeVoicePanel.onMounted() 轮询逻辑');
+  assert.match(mountedBody, /if \(unmounted\) return/, '卸载后不得继续注册轮询定时器');
+  assert.match(mountedBody, /finishedAny/, '轮询必须检测任一进行中任务结束（不止全部清零）');
+  assert.match(mountedBody, /emit\('refresh'\)/, '异步配音任务轮询结束后必须上抛 refresh');
+  assert.match(episodeVoiceSource, /defineExpose\(\{\s*load,\s*loadMissing\s*\}\)/, '必须暴露 load 与 loadMissing 供父级同步刷新');
+});
+
+test('ShotVoicePanel：单镜抽屉内轮询完成、取消与重试都必须上抛 refresh 事件', () => {
+  const cancelBody = shotVoiceSource.slice(
+    shotVoiceSource.indexOf('async function cancelJob('),
+    shotVoiceSource.indexOf('async function retryJob(')
+  );
+  assert.ok(cancelBody.length > 0, '找不到 ShotVoicePanel.cancelJob()');
+  assert.match(cancelBody, /emit\('refresh'\)/, '单镜取消配音后必须通知父级刷新');
+
+  const retryBody = shotVoiceSource.slice(
+    shotVoiceSource.indexOf('async function retryJob('),
+    shotVoiceSource.indexOf('async function previewSync(')
+  );
+  assert.ok(retryBody.length > 0, '找不到 ShotVoicePanel.retryJob()');
+  assert.match(retryBody, /emit\('refresh'\)/, '单镜重试配音后必须通知父级刷新');
+
+  const mountedBody = shotVoiceSource.slice(
+    shotVoiceSource.indexOf('onMounted('),
+    shotVoiceSource.indexOf('onBeforeUnmount(')
+  );
+  assert.ok(mountedBody.length > 0, '找不到 ShotVoicePanel.onMounted() 轮询逻辑');
+  assert.match(mountedBody, /if \(unmounted\) return/, '抽屉快速关闭后不得继续注册轮询定时器');
+  assert.match(mountedBody, /emit\('refresh'\)/, '单镜异步配音任务轮询结束后必须上抛 refresh');
+});
+
+test('StoryboardStage：步骤 1 仅在 activeJobCount > 0 时只读轮询配音总览，不覆盖未保存草稿', () => {
+  assert.match(stageSource, /import\s*\{[^}]*\bonBeforeUnmount\b[^}]*\}\s*from\s*'vue'/, '必须引入 onBeforeUnmount 清理轮询定时器');
+  const pollBody = stageSource.slice(
+    stageSource.indexOf('function stopVoicePoll('),
+    stageSource.indexOf('function resetEpisodeState(')
+  );
+  assert.ok(pollBody.length > 0, '找不到步骤 1 只读轮询实现');
+  assert.match(pollBody, /activeTab\.value === 'shots'/, '只读轮询只应在步骤 1 运行（步骤 2 由 EpisodeVoicePanel 负责）');
+  assert.match(pollBody, /voiceProgress\.value\.activeJobCount > 0/, '只在存在进行中配音任务时轮询');
+  assert.match(pollBody, /await loadVoiceData\(\)/, '轮询只能调用只读的 loadVoiceData()');
+  assert.doesNotMatch(pollBody, /reloadShots\(|shots\.value\s*=|baselines\.value\s*=/, '步骤 1 轮询绝不得覆盖 shots/baselines（否则会冲掉未保存草稿）');
+  assert.match(stageSource, /onBeforeUnmount\(\(\) => \{\s*stopVoicePoll\(\);\s*\}\)/, '组件卸载时必须清理配音轮询定时器');
+});
+
+test('StoryboardStage：切集与空 episodeId 彻底复位旧镜头/旧子步骤，jumpToShot 预选避免闪现旧镜头', () => {
+  const resetBody = stageSource.slice(
+    stageSource.indexOf('function resetEpisodeState('),
+    stageSource.indexOf('async function loadLinks(')
+  );
+  assert.ok(resetBody.length > 0, '找不到 resetEpisodeState()');
+  assert.match(resetBody, /stopVoicePoll\(\)/, '切集时必须先停掉旧集的只读轮询');
+  assert.match(resetBody, /shots\.value = \[\]/, '切集时必须清空旧剧集镜头');
+  assert.match(resetBody, /episodeVoiceData\.value = null/, '切集时必须清空旧剧集配音总览');
+  assert.match(resetBody, /activeTab\.value = 'shots'/, '空 episodeId 或切集加载前必须复位回步骤 1');
+
+  const loadStart = stageSource.indexOf('async function load()');
+  const loadEmptyEnd = stageSource.indexOf('const episodeId = props.episodeId;', loadStart);
+  assert.ok(loadStart >= 0 && loadEmptyEnd > loadStart, '找不到 load() 空 episodeId 守卫区段');
+  const loadEmptyBody = stageSource.slice(loadStart, loadEmptyEnd);
+  assert.match(loadEmptyBody, /resetEpisodeState\(\)/, '空 episodeId 时 load() 必须调用 resetEpisodeState() 复位 activeTab');
+
+  const jumpShotBody = stageSource.slice(
+    stageSource.indexOf('async function jumpToShot('),
+    stageSource.indexOf('async function saveFromButton(')
+  );
+  assert.ok(jumpShotBody.length > 0, '找不到 jumpToShot() 实现');
+  const selectAt = jumpShotBody.indexOf('selectedId.value = target');
+  const goTabAt = jumpShotBody.indexOf("await goTab('shots')");
+  assert.ok(selectAt >= 0 && goTabAt > selectAt, 'jumpToShot 必须在 goTab("shots") 之前选中目标镜头，避免切回步骤 1 时闪现旧镜头');
+});
+
+test('StoryboardStage：多镜脏状态保存按钮安全包装、精准写回与并发防呆', () => {
+  assert.match(stageSource, /async function saveFromButton\(/, '保存按钮必须走异常安全的 saveFromButton，避免未捕获 Promise 拒绝');
+  assert.match(template, /@click="saveFromButton"/, '保存按钮必须绑定到 saveFromButton');
+  assert.match(template, /otherDirtyCount/, '右侧关联卡在存在其它脏镜头时必须诚实提示将一并保存');
+  assert.match(template, /substep-dirty-tip/, '步骤 1 底部流转条在存在未保存镜头时必须提示将自动先保存');
+
+  const saveBody = stageSource.slice(
+    stageSource.indexOf('async function save()'),
+    stageSource.indexOf('async function goTab')
+  );
+  assert.match(
+    saveBody,
+    /if \(!ids\.size && selected\.value\?\.id\) ids\.add\(selected\.value\.id\)/,
+    '存在脏镜头时不得把未改动的当前选中镜头一并写回（避免误标 production_outdated）'
+  );
+
+  const goTabBody = stageSource.slice(
+    stageSource.indexOf('async function goTab'),
+    stageSource.indexOf('async function jumpToVoice')
+  );
+  assert.match(goTabBody, /if \(saving\.value\) return false/, '保存进行中必须拦住重复切页，防止并发双写');
+  assert.match(goTabBody, /if \(props\.episodeId !== startEpisodeId\) return false/, '自动保存期间若已切集，不得污染新剧集子步骤');
+});
