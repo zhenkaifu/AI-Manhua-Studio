@@ -178,6 +178,13 @@ class Shot(Base):
     characters_json: Mapped[str] = mapped_column(Text, default="[]")  # 名字列表
     action: Mapped[str | None] = mapped_column(Text, nullable=True)
     dialogue: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # T14：逐镜结构化音频行（JSON 数组），元素形如
+    # {"type": "dialogue"|"narration", "character": str|null, "text": str}。
+    # ``dialogue`` 仍是派生展示字段（只收对白行），旧剧本只有 dialogue 字符串时
+    # 由落库/迁移逻辑包装成一条 dialogue 行，行为与历史完全一致。
+    audio_lines_json: Mapped[str] = mapped_column(Text, default="[]")
+    # T14：音效标签（小写英文短标签数组，如 ["rain", "door"]），可为空数组。
+    sfx_tags_json: Mapped[str] = mapped_column(Text, default="[]")
     visual_prompt: Mapped[str | None] = mapped_column(Text, nullable=True)
     # Sprint 6.5：用户编辑保存的自定义 Prompt（不影响历史图片记录）
     custom_prompt: Mapped[str | None] = mapped_column(Text, nullable=True)

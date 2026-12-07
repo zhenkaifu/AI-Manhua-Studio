@@ -1,5 +1,27 @@
 from datetime import datetime
-from pydantic import BaseModel
+
+from pydantic import BaseModel, field_validator
+
+
+#: 允许的音频行类型：对白 / 旁白（角色内心独白也归入 narration）。
+AUDIO_LINE_TYPES = ("dialogue", "narration")
+
+
+class AudioLineIn(BaseModel):
+    """逐镜结构化音频行（T14）。
+
+    * ``type="dialogue"``：对白，必须带 ``character``（说话人名）。
+    * ``type="narration"``：旁白；``character`` 为 ``None`` 表示纯旁白，
+      非空表示该角色的内心独白。
+
+    结构上的强约束（type 非法、text 为空等）统一由
+    :func:`app.services.episode_service.normalize_audio_lines` 做归一化/拒绝，
+    以便在落库前给出统一的中文 422 错误；这里只描述字段，避免两处口径漂移。
+    """
+
+    type: str = "dialogue"
+    character: str | None = None
+    text: str = ""
 
 
 class ShotIn(BaseModel):
@@ -12,7 +34,28 @@ class ShotIn(BaseModel):
     characters: list[str] = []
     action: str = ""
     dialogue: str = ""
+    # T14：结构化音频行与音效标签（均可选；缺省时按 dialogue 兼容包装）。
+    # 这里声明为「结构化音频行字典列表」：落库前的严格校验统一收敛在
+    # ``episode_service.normalize_audio_lines``（给出中文 422），避免 schema 与
+    # 服务层两套口径。已构造的 :class:`AudioLineIn` 会被归一成 dict。
+    lines: list[dict] | None = None
+    sfx: list[str] | None = None
     visual_prompt: str = ""
+
+    @field_validator("lines", mode="before")
+    @classmethod
+    def _coerce_audio_lines(cls, value):
+        """只做形状归一（Pydantic 行对象 → dict），语义校验交给服务层纯函数。"""
+        if value is None:
+            return None
+        if isinstance(value, AudioLineIn):
+            return [value.model_dump()]
+        if isinstance(value, (list, tuple)):
+            return [
+                item.model_dump() if isinstance(item, AudioLineIn) else item
+                for item in value
+            ]
+        return value
 
 
 class EpisodeImport(BaseModel):
@@ -37,6 +80,10 @@ class ShotOut(BaseModel):
     characters: list[str]
     action: str | None
     dialogue: str | None
+    # T14：结构化音频行与音效标签。``dialogue`` 仍是派生展示字段（只含对白行），
+    # 旁白/内心独白只出现在 ``lines`` 里，两者互不污染。
+    lines: list[AudioLineIn] = []
+    sfx_tags: list[str] = []
     visual_prompt: str | None
 
 

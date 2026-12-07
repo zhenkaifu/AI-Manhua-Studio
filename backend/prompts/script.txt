@@ -12,6 +12,8 @@
 9. 不要擅自改变原小说的重要剧情。
 10. 使用精美的中国2.5D国漫视觉风格。
 
+每个镜头还必须输出结构化音频行 lines 与音效标签 sfx（详见下方「音频行规则」）。
+
 visual_prompt 必须包含：
 - 人物外观
 - 人物动作
@@ -23,6 +25,15 @@ visual_prompt 必须包含：
 景别 camera 从以下值中选择：wide shot（远景）、medium shot（中景）、close-up（特写）、low angle（仰拍）、high angle（俯拍）。
 
 只输出合法JSON，不要输出Markdown，不要输出任何解释性文字。
+
+音频行规则（lines 与 sfx）：
+1. lines 是本镜头全部声音内容的结构化表达，每个元素为 {"type": "dialogue" 或 "narration", "character": 说话人姓名或 null, "text": 台词正文}。
+2. type="dialogue" 表示角色对白，必须填写 character（角色姓名，须与 characters 中的姓名或别名一致），text 为简体中文台词。
+3. type="narration" 表示旁白或角色内心独白（漫剧中角色心里话即旁白）。先判断本镜头是否有必要加入旁白或角色心里话：有必要才输出 narration 行，没有必要就绝不硬凑，宁可 lines 里只有对白或为空数组。
+4. narration 行用于纯旁白时 character 填 null；用于某个角色的内心独白时 character 填该角色姓名。narration 的 text 不得与对白重复。
+5. 每个出场角色都可以有对白，不要只写主角；同一镜头多名角色对话时按说话顺序依次输出多条 dialogue 行，character 必须准确。
+6. sfx 为本镜头关键动作或环境音效标签数组，取 0~3 个小写英文短标签（例如 "rain"、"door"、"footstep"、"thunder"、"wind"），没有合适音效就输出空数组 []。
+7. dialogue 字段保留作为兼容展示字段：填写本镜头的对白内容（多位角色可用「角色：台词」分号分隔），没有对白填空字符串；旁白与内心独白不要写进 dialogue。
 
 JSON 结构必须严格如下：
 {
@@ -46,7 +57,12 @@ JSON 结构必须严格如下：
       "camera": "medium shot",
       "characters": ["char_01"],
       "action": "镜头内动作描述",
-      "dialogue": "对白，无对白则为空字符串",
+      "dialogue": "对白（兼容字段），角色名：台词；多位角色用中文分号分隔；无对白则为空字符串",
+      "lines": [
+        {"type": "dialogue", "character": "角色姓名", "text": "该角色的对白"},
+        {"type": "narration", "character": null, "text": "旁白；角色内心独白时 character 填该角色姓名；无必要时不要输出 narration 行"}
+      ],
+      "sfx": ["rain", "door"],
       "visual_prompt": "视觉提示词"
     }
   ]

@@ -1,5 +1,7 @@
 """数据库迁移集合。所有迁移幂等：可重复执行，失败事务回滚。"""
 
+import json
+
 from sqlalchemy import text
 
 from app.database.connection import engine
@@ -498,6 +500,114 @@ def migrate_character_default_voice() -> dict:
     return {"columns_added": ["characters.default_voice"], "table_created": False}
 
 
+# ---------- T14：逐镜音频行与音效标签 ----------
+
+_AUDIO_LINES_COLUMNS = {
+    # 列名 -> 建列 DDL。``default '[]'`` 与 ORM 定义保持一致，
+    # 让旧库加列后既有的行天然拿到空数组语义（随后由回填逻辑补真实内容）。
+    "audio_lines_json": "ALTER TABLE shots ADD COLUMN audio_lines_json TEXT DEFAULT '[]'",
+    "sfx_tags_json": "ALTER TABLE shots ADD COLUMN sfx_tags_json TEXT DEFAULT '[]'",
+}
+
+
+def migrate_shot_audio_lines() -> dict:
+    """为 ``shots`` 加 ``audio_lines_json`` / ``sfx_tags_json``，幂等且回填旧行。
+
+    安全策略（与 ``migrate_character_default_voice`` 同一套口径）：
+        * 表已存在时只做 ``ALTER TABLE ... ADD COLUMN``，两列**分别**检查存在性，
+          中断后重跑只会补齐缺的那一列，重复执行不报错；
+        * 表不存在（全新库）时交给 ORM 建完整表，绝不手写残缺建表语句；
+        * 旧行回填：``audio_lines_json`` 为空 / ``[]`` 时从既有 ``dialogue``
+          派生**一条** dialogue 行（说话人沿用 ``voice_generation_service
+          .split_speaker`` 的统一口径），无台词则保持空数组；``sfx_tags_json``
+          统一回填为空数组。回填**只做一次**（以列为空为准），绝不覆盖作者
+          已经写入的结构化音频行；
+        * 任何异常整体回滚，不会留下半迁移的库。
+    """
+    from app.database.connection import Base
+    from app.database.models import Shot
+
+    with engine.begin() as conn:
+        tables = {
+            row[0]
+            for row in conn.execute(
+                text("SELECT name FROM sqlite_master WHERE type = 'table'")
+            )
+        }
+    if "shots" not in tables:
+        Base.metadata.create_all(engine, tables=[Shot.__table__])
+        return {
+            "columns_added": sorted(_AUDIO_LINES_COLUMNS),
+            "table_created": True,
+            "backfilled": 0,
+        }
+
+    added: list[str] = []
+    with engine.begin() as conn:
+        existing = {r[1] for r in conn.execute(text("PRAGMA table_info(shots)"))}
+        for column, ddl in _AUDIO_LINES_COLUMNS.items():
+            if column in existing:
+                continue
+            conn.execute(text(ddl))
+            added.append(column)
+        # 无论本轮是否新加列，都把「空数组」统一成规范形态，避免 NULL 逃出去。
+        conn.execute(text(
+            "UPDATE shots SET audio_lines_json = '[]' "
+            "WHERE audio_lines_json IS NULL OR TRIM(audio_lines_json) = ''"
+        ))
+        conn.execute(text(
+            "UPDATE shots SET sfx_tags_json = '[]' "
+            "WHERE sfx_tags_json IS NULL OR TRIM(sfx_tags_json) = ''"
+        ))
+
+    backfilled = _backfill_shot_audio_lines()
+    return {"columns_added": added, "table_created": False, "backfilled": backfilled}
+
+
+def _backfill_shot_audio_lines() -> int:
+    """从既有 ``dialogue`` 派生单行 audio_lines（仅对空数组的行生效）。
+
+    历史 Shot 只有 ``dialogue`` 字符串，读接口需要 ``lines`` 才能结构化作答；
+    这里把它包装成一条 dialogue 行，说话人前缀按 ``split_speaker`` 拆出来，
+    派生结果与「旧剧本导入」路径完全一致。返回被回填的行数。
+    """
+    from app.services.voice_generation_service import split_speaker
+
+    rows = []
+    with engine.connect() as conn:
+        rows = conn.execute(text(
+            "SELECT id, dialogue FROM shots "
+            "WHERE dialogue IS NOT NULL AND TRIM(dialogue) <> '' "
+            "AND (audio_lines_json IS NULL OR TRIM(audio_lines_json) IN ('', '[]'))"
+        )).all()
+    if not rows:
+        return 0
+
+    payloads = []
+    for shot_id, dialogue in rows:
+        speaker, line = split_speaker(dialogue)
+        if not line:
+            continue
+        payloads.append({
+            "id": shot_id,
+            "audio_lines_json": json.dumps(
+                [{"type": "dialogue", "character": speaker, "text": line}],
+                ensure_ascii=False,
+            ),
+        })
+    if not payloads:
+        return 0
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "UPDATE shots SET audio_lines_json = :audio_lines_json "
+                "WHERE id = :id"
+            ),
+            payloads,
+        )
+    return len(payloads)
+
+
 # ---------- P2：整集合成与导出（FFmpeg） ----------
 
 def migrate_episode_export() -> dict:
@@ -693,6 +803,7 @@ MIGRATION_SEQUENCE: tuple[str, ...] = (
     "migrate_episode_export",
     "migrate_character_default_voice",
     "migrate_autopilot_runs",
+    "migrate_shot_audio_lines",
 )
 
 
