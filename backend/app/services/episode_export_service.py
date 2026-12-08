@@ -64,7 +64,7 @@ from app.database.models import (
     ShotVoice,
 )
 from app.providers import ffmpeg_provider as ff
-from app.services import asset_service
+from app.services import asset_service, sfx_service
 
 #: 整集导出在 ``GenerationJob`` 里的目标类型标记。
 TARGET_TYPE = "export"
@@ -95,6 +95,7 @@ DEGRADATION_SILENT_MISSING = "silent_missing_voice"     # 有台词但没有可�
 DEGRADATION_SILENT_SCRIPT = "silent_no_dialogue"        # 镜头本来就没有台词
 DEGRADATION_VOICE_FALLBACK = "voice_unselected_fallback"  # 未选定稿，用了最新配音版本
 DEGRADATION_VOICE_EXTENDED = "voice_extended_duration"  # 台词比剧本长，镜头被拉长
+DEGRADATION_SFX_MISSING = "sfx_missing"                 # 镜头音效未命中 / 丢失 / 非音频
 
 #: 降级枚举 -> 中文标签（前端直接展示，不需要自己维护一套翻译）。
 DEGRADATION_LABELS: dict[str, str] = {
@@ -103,6 +104,7 @@ DEGRADATION_LABELS: dict[str, str] = {
     DEGRADATION_SILENT_SCRIPT: "无台词（剧本未写台词，本来无需配音）",
     DEGRADATION_VOICE_FALLBACK: "未选定稿，使用最新配音版本",
     DEGRADATION_VOICE_EXTENDED: "镜头已拉长以容纳超长台词",
+    DEGRADATION_SFX_MISSING: "部分或全部音效缺失（未混入缺失音效）",
 }
 
 #: 片段缓存在 ``get_storage(SCOPE_TEMP)`` 下的固定子目录。
@@ -288,6 +290,333 @@ def _speaker_line(dialogue: str | None) -> str:
     return text
 
 
+def _shot_audio_lines(shot: Shot) -> list[dict]:
+    """读取镜头结构化音频行（纯读、容错）；无 lines 的旧镜头返回空列表。"""
+    from app.services.voice_generation_service import shot_audio_lines
+
+    lines: list[dict] = []
+    for raw in shot_audio_lines(shot):
+        text = str(raw.get("text") or "").strip()
+        if not text:
+            continue
+        line_type = str(raw.get("type") or "dialogue").strip().lower()
+        if line_type not in ("dialogue", "narration"):
+            line_type = "dialogue"
+        character = raw.get("character")
+        character = str(character).strip() if isinstance(character, str) else None
+        character = character or None
+        lines.append(
+            {
+                "type": line_type,
+                "character": character,
+                "text": text,
+            }
+        )
+    return lines
+
+
+def _has_spoken_text(
+    dialogue: str | None, audio_lines: list[dict] | None = None
+) -> bool:
+    """判断镜头是否有需要配音的内容（兼容旧 dialogue 与新 audio_lines）。"""
+    if (dialogue or "").strip():
+        return True
+    for line in audio_lines or ():
+        if isinstance(line, dict) and str(line.get("text") or "").strip():
+            return True
+    return False
+
+
+def _format_audio_line_subtitle(line: dict) -> str:
+    """把单条结构化音频行格式化为字幕文本（含旁白与内心独白前缀）。
+
+    约定（T17）：
+        * 纯旁白（``type="narration"`` 且无 ``character``）→ ``旁白：{text}``；
+        * 内心独白（``type="narration"`` 且带 ``character``）→ ``{character}（内心）：{text}``；
+        * 对白（``type="dialogue"``）→ ``{character}：{text}``（无 character 时回退 ``_speaker_line``）。
+    """
+    text = str(line.get("text") or "").strip()
+    if not text:
+        return ""
+    line_type = str(line.get("type") or "dialogue").strip().lower()
+    character = line.get("character")
+    character = str(character).strip() if isinstance(character, str) else ""
+    if line_type == "narration":
+        if character:
+            return f"{character}（内心）：{text}"
+        return f"旁白：{text}"
+    if character:
+        return f"{character}：{text}"
+    return _speaker_line(text)
+
+
+def _format_shot_subtitle(
+    dialogue: str | None, audio_lines: list[dict] | None = None
+) -> str:
+    """生成单镜字幕文本：有结构化 ``audio_lines`` 时逐行格式化，旧剧集保持原口径。"""
+    if audio_lines:
+        formatted = [
+            item
+            for line in audio_lines
+            if isinstance(line, dict) and (item := _format_audio_line_subtitle(line))
+        ]
+        if formatted:
+            return "\n".join(formatted)
+    return _speaker_line(dialogue)
+
+
+def _sfx_manifest_summary(resolution: dict) -> dict:
+    """把 ``sfx_service.resolve_shot_sfx`` 的结果整理成逐镜 manifest 结构。"""
+    return {
+        "tags": list(resolution.get("tags") or []),
+        "items": [dict(item) for item in (resolution.get("items") or [])],
+        "resolved_count": int(resolution.get("resolved_count") or 0),
+        "missing_count": int(resolution.get("missing_count") or 0),
+        "file_missing_count": int(resolution.get("file_missing_count") or 0),
+        "not_audio_count": int(resolution.get("not_audio_count") or 0),
+        "unresolved_count": int(resolution.get("unresolved_count") or 0),
+        "ok": bool(resolution.get("ok", True)),
+        "notes": list(resolution.get("notes") or []),
+        "cache_key": str(resolution.get("cache_key") or ""),
+    }
+
+
+def _apply_runtime_sfx_missing(summary: dict, runtime_missing: list[dict]) -> dict:
+    """把**渲染期**才发现丢失的音效从 ``resolved`` 降级为 ``file_missing``（纯函数）。
+
+    为什么需要它：``build_manifest`` 的音效明细来自**创建任务时**的体检快照
+    （``sfx_service.resolve_shot_sfx``）。排队期间素材被删或移动时，快照仍写着
+    「命中」，而片段渲染已经跳过该条——若不在这里按运行期事实覆写，
+    manifest 就会宣称成片里有音效，属于静默降级。
+
+    只改「确实送进滤镜图前丢失」的那几条（按 ``tag`` 精确匹配 ``resolved`` 项），
+    未命中/非音频等既有状态保持原样；计数与 ``ok`` 同步重算。
+    """
+    if not runtime_missing:
+        return summary
+    lost: dict[str, str] = {}
+    for entry in runtime_missing:
+        if isinstance(entry, dict):
+            tag = str(entry.get("tag") or "")
+            if tag:
+                lost[tag] = str(entry.get("reason") or "音效文件在合成时已丢失")
+
+    items: list[dict] = []
+    for item in summary.get("items") or []:
+        if not isinstance(item, dict):
+            continue
+        current = dict(item)
+        tag = str(current.get("tag") or "")
+        if tag in lost and current.get("status") == sfx_service.STATUS_RESOLVED:
+            current["status"] = sfx_service.STATUS_FILE_MISSING
+            current["file_size"] = None
+            current["message"] = (
+                f"标签 {tag} 对应的音效文件在合成时已丢失，本次未混入成片"
+                f"（{lost[tag]}）"
+            )
+        items.append(current)
+
+    counts = {status: 0 for status in sfx_service.ALL_STATUSES}
+    for item in items:
+        status = str(item.get("status") or "")
+        if status in counts:
+            counts[status] += 1
+    unresolved = (
+        counts[sfx_service.STATUS_MISSING]
+        + counts[sfx_service.STATUS_FILE_MISSING]
+        + counts[sfx_service.STATUS_NOT_AUDIO]
+    )
+    extra_notes = [
+        str(item["message"])
+        for item in items
+        if item.get("status") == sfx_service.STATUS_FILE_MISSING
+        and str(item.get("tag") or "") in lost
+        and item.get("message")
+    ]
+    merged = {**summary}
+    merged.update(
+        {
+            "items": items,
+            "resolved_count": counts[sfx_service.STATUS_RESOLVED],
+            "missing_count": counts[sfx_service.STATUS_MISSING],
+            "file_missing_count": counts[sfx_service.STATUS_FILE_MISSING],
+            "not_audio_count": counts[sfx_service.STATUS_NOT_AUDIO],
+            "unresolved_count": unresolved,
+            "ok": unresolved == 0,
+            "notes": [*(summary.get("notes") or []), *extra_notes],
+        }
+    )
+    return merged
+
+
+def _resolve_runtime_sfx_paths(spec: dict) -> tuple[list[Path], list[dict]]:
+    """把镜头快照中 ``resolved`` 的音效项解析成真实本地路径（缺失不抛错）。
+
+    返回 ``(可用音效文件列表, 运行期发现缺失的条目)``。同一份文件被多个标签命中时
+    按规范路径去重，避免同一音效重复叠加导致音量翻倍。
+    """
+    sfx = spec.get("sfx") or {}
+    items = sfx.get("items") or []
+    media = _media_storage()
+    resolved_paths: list[Path] = []
+    seen_paths: set[str] = set()
+    runtime_missing: list[dict] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        if item.get("status") != sfx_service.STATUS_RESOLVED:
+            continue
+        rel = item.get("file_path")
+        tag = str(item.get("tag") or "")
+        if not rel:
+            runtime_missing.append({"tag": tag, "reason": "音效路径为空"})
+            continue
+        try:
+            path = media.path(str(rel))
+        except TraversalPathError:
+            runtime_missing.append({"tag": tag, "reason": "音效路径无效"})
+            continue
+        if not media.exists(path):
+            runtime_missing.append({"tag": tag, "reason": "音效文件在合成时已丢失"})
+            continue
+        key = str(media.resolve(path))
+        if key in seen_paths:
+            continue
+        seen_paths.add(key)
+        resolved_paths.append(media.resolve(path))
+    return resolved_paths, runtime_missing
+
+
+def _sfx_cache_entries(spec: dict) -> list[dict]:
+    """提取参与缓存键的音效信息（不含 shot_id，含真实文件内容 SHA256）。"""
+    sfx = spec.get("sfx") or {}
+    items = sfx.get("items") or []
+    media = _media_storage()
+    entries: list[dict] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        rel = item.get("file_path")
+        sha256: str | None = None
+        if item.get("status") == sfx_service.STATUS_RESOLVED and rel:
+            try:
+                resolved = media.path(str(rel))
+                sha256 = _file_fingerprint(resolved)
+            except TraversalPathError:
+                sha256 = None
+        entries.append(
+            {
+                "tag": str(item.get("tag") or ""),
+                "status": str(item.get("status") or ""),
+                "asset_id": item.get("asset_id"),
+                "file_size": item.get("file_size"),
+                "sha256": sha256,
+            }
+        )
+    return entries
+
+
+def _shot_audio_plan(
+    *, has_voice: bool, has_bgm: bool, sfx_count: int = 0,
+    duck_bgm: bool = True, duck_available: bool = True,
+) -> dict:
+    """片段多轨规划 → manifest 字段（纯函数，委托 provider 统一判定）。
+
+    manifest 里刻意**不含** ``duck_available``：本机滤镜能力属于运行时环境，
+    不应该写进「这一集的内容清单」；它只影响同一份清单在缓存键里的闪避模式。
+    """
+    plan = ff.segment_audio_plan(
+        has_voice=has_voice, has_bgm=has_bgm,
+        duck_bgm=duck_bgm, duck_available=duck_available,
+        sfx_count=sfx_count,
+    )
+    return {
+        "bgm_duck": plan["bgm_duck"],
+        "sfx_count": plan["sfx_count"],
+    }
+
+
+def _config_bgm_volume(config: dict) -> float:
+    raw = config.get("bgm_volume")
+    return float(settings.ffmpeg_bgm_volume if raw is None else raw)
+
+
+def _config_sfx_volume(config: dict) -> float:
+    raw = config.get("sfx_volume")
+    value = ff.DEFAULT_SFX_VOLUME if raw is None else float(raw)
+    return max(0.0, min(1.0, value))
+
+
+def _config_duck_bgm(config: dict) -> bool:
+    raw = config.get("duck_bgm")
+    return True if raw is None else bool(raw)
+
+
+def _lines_for_cache(lines: list[dict] | None) -> list[list[str]]:
+    """把结构化音频行压成稳定、可哈希的缓存指纹片段（纯函数）。
+
+    只保留「会影响配音内容」的字段（类型/角色/文本），并沿用 manifest 的字幕
+    格式化口径：旁白/内心独白前缀会改变烧录字幕与 SRT，因此必须进缓存键。
+    """
+    entries: list[list[str]] = []
+    for line in lines or ():
+        if not isinstance(line, dict):
+            continue
+        text = _format_audio_line_subtitle(line)
+        if not text:
+            continue
+        entries.append(
+            [
+                str(line.get("type") or "dialogue"),
+                str(line.get("character") or ""),
+                text,
+            ]
+        )
+    return entries
+
+
+def sfx_export_summary(manifest: dict) -> dict:
+    """整集音效汇总（供 preflight / 任务回执给前端做导出前提示）。
+
+    ``resolved_count`` / ``missing_count`` 统计的是**音效条目**而非镜头数：
+    一个镜头可能登记多个标签，只命中一半时用户需要看到「缺几个」而不是「缺一镜」。
+    该函数只读 ``build_manifest`` 的产出，不再查库。
+    """
+    shots_with_tags = 0
+    resolved = missing = 0
+    file_missing = not_audio = 0
+    for item in manifest.get("shots") or ():
+        sfx = item.get("sfx") or {}
+        if not sfx.get("tags"):
+            continue
+        shots_with_tags += 1
+        resolved += int(sfx.get("resolved_count") or 0)
+        missing += int(sfx.get("missing_count") or 0)
+        file_missing += int(sfx.get("file_missing_count") or 0)
+        not_audio += int(sfx.get("not_audio_count") or 0)
+    unresolved = missing + file_missing + not_audio
+    return {
+        "ok": unresolved == 0,
+        "shot_count": shots_with_tags,
+        "resolved_count": resolved,
+        "missing_count": missing,
+        "file_missing_count": file_missing,
+        "not_audio_count": not_audio,
+        "unresolved_count": unresolved,
+        "volume": ff.DEFAULT_SFX_VOLUME,
+        "detail": (
+            None
+            if unresolved == 0
+            else (
+                f"有 {unresolved} 个镜头音效未命中或文件不可用，"
+                "这些音效不会混入成片（导出仍可继续，交付说明会逐镜标注）"
+                if shots_with_tags
+                else None
+            )
+        ),
+    }
+
+
 # ------------------------------------------------------------------ 计划构建
 
 
@@ -437,6 +766,37 @@ def build_manifest(db: Session, episode: Episode, *, prefer_video: bool = True) 
         else:
             degradations.append(DEGRADATION_SILENT_SCRIPT)
 
+        # ---- 多轨音源（T17）：结构化音频行 + 镜头音效解析结果 ----
+        # ``audio_lines`` 是配音与字幕的唯一真值来源（旧剧集为空列表，
+        # 其字幕仍按 ``dialogue`` 走 ``_speaker_line``，产物结构零回归）。
+        audio_lines = _shot_audio_lines(shot)
+        sfx_resolution = (
+            sfx_service.resolve_shot_sfx(db, shot)
+            if sfx_service.load_shot_sfx_tags(shot)
+            else {
+                "tags": [],
+                "items": [],
+                "resolved_count": 0,
+                "missing_count": 0,
+                "file_missing_count": 0,
+                "not_audio_count": 0,
+                "unresolved_count": 0,
+                "ok": True,
+                "notes": [],
+                "cache_key": "",
+            }
+        )
+        sfx_summary = _sfx_manifest_summary(sfx_resolution)
+        if sfx_summary["unresolved_count"] > 0:
+            # 音效缺失**不阻断导出**（画面与配音仍然成立），但必须显式可见：
+            # 机读标签进 ``degradations``，中文原因进 notes。
+            degradations.append(DEGRADATION_SFX_MISSING)
+            notes.append(
+                f"镜头 {shot.shot_index} 有 {sfx_summary['unresolved_count']} 个音效"
+                "未命中或文件不可用，该镜音效未完整混入成片；"
+                f"请到音效库补齐或移除对应标签后重新导出（{DEGRADATION_SFX_MISSING}）"
+            )
+
         segment_seconds = round(max(MIN_SEGMENT_SECONDS, segment), 3)
         plan.append(
             {
@@ -445,7 +805,21 @@ def build_manifest(db: Session, episode: Episode, *, prefer_video: bool = True) 
                 "scene": shot.scene,
                 "action": shot.action,
                 "dialogue": shot.dialogue,
-                "subtitle": _speaker_line(shot.dialogue),
+                "subtitle": _format_shot_subtitle(shot.dialogue, audio_lines),
+                # 结构化音频行（含旁白/内心独白）与音效解析明细：manifest 逐镜
+                # 记录「这一版的这一镜到底念了什么、叠了哪些音效、哪些没命中」。
+                "audio_lines": audio_lines,
+                "sfx": sfx_summary,
+                # 多轨事实：本次这一镜实际叠了哪些轨、BGM 闪避是否真的生效。
+                # ``bgm_duck`` 由 provider 的纯函数判定，filter 走哪条路就记哪条，
+                # 回退档会在这里如实写 ``fallback_volume``（显式降级）。
+                **_shot_audio_plan(
+                    has_voice=voice_path is not None and _has_spoken_text(
+                        shot.dialogue, audio_lines
+                    ),
+                    has_bgm=False,
+                    sfx_count=sfx_summary["resolved_count"],
+                ),
                 "source_kind": source_kind,
                 "asset_id": asset_id,
                 "rel_path": asset_service.media_relative(rel_path),
@@ -670,8 +1044,11 @@ def preflight(
     available = _ffmpeg_status()
     bgm = _bgm_preflight(db, episode, bgm_asset_id)
     voice_report = _missing_voice_report(db, episode, manifest["missing_voice"])
+    # 音效汇总：与 bgm 并列，让前端在「开始合成」之前就能提示「有几个音效不会混入」。
+    sfx = sfx_export_summary(manifest)
     return {
         "bgm": bgm,
+        "sfx": sfx,
         "episode_id": episode.id,
         "episode_title": episode.title,
         "ready": not manifest["missing"] and available["available"],
@@ -993,6 +1370,7 @@ def create_job(
     subtitle_mode: str = "burned",
     bgm_asset_id: str | None = None,
     bgm_volume: float | None = None,
+    sfx_volume: float | None = None,
     prefer_video: bool = True,
     profile_id: str | None = None,
     fast_recompose: bool = False,
@@ -1003,6 +1381,9 @@ def create_job(
     就抛中文 400）。冻结进快照后，排队期间切档不会让成片规格漂移。
     ``fast_recompose``：快速重合片模式——未变更镜头直接复用片段缓存
     （见 :func:`_segment_cache_key`），只重渲染真正改动过的镜头。
+    ``sfx_volume``：镜头音效的独立音量（0–1，缺省
+    :data:`ffmpeg_provider.DEFAULT_SFX_VOLUME`）。它只作用于音效轨，不影响配音
+    与 BGM；必须冻结进快照，否则排队期间改配置会让成片音效响度莫名变化。
     """
     episode = db.get(Episode, episode_id)
     if not episode:
@@ -1079,6 +1460,8 @@ def create_job(
         "bgm_volume": float(
             settings.ffmpeg_bgm_volume if bgm_volume is None else bgm_volume
         ),
+        # 音效独立音量冻结进快照（与 bgm_volume 同一口径：显式传参优先，否则用默认档）。
+        "sfx_volume": _config_sfx_volume({"sfx_volume": sfx_volume}),
         "fade_seconds": settings.ffmpeg_fade_seconds,
         "prefer_video": bool(prefer_video),
         "planned_duration": manifest["total_duration"],
@@ -1452,6 +1835,24 @@ def _segment_args(
             voice_index = inputs
             inputs += 1
 
+    # 镜头音效（T17）：每条命中的音效作为独立输入，各自按 ``sfx_volume`` 调音量后
+    # 与配音总线 amix 叠加。文件在渲染期丢失时**不中断导出**——只跳过该条，
+    # 由 run_job 依据快照把 ``sfx_missing`` 写进交付 notes（显式降级）。
+    sfx_inputs: list[tuple[int, float]] = []
+    sfx_volume = _config_sfx_volume(config)
+    sfx_paths, runtime_sfx_missing = _resolve_runtime_sfx_paths(spec)
+    if runtime_sfx_missing:
+        spec.setdefault("runtime_sfx_missing", []).extend(runtime_sfx_missing)
+    for sfx_path in sfx_paths:
+        args += ["-i", str(sfx_path)]
+        sfx_inputs.append((inputs, sfx_volume))
+        inputs += 1
+    # 运行期事实：快照里的 ``sfx_count`` 只是「创建任务时体检命中」的数字，
+    # 排队期间文件被删就会与成片不符。manifest 必须以**实际送进滤镜图**的条数
+    # 为准，否则会出现「sfx_count=1 而成片里没有音效」的静默降级。
+    spec["runtime_sfx_count"] = len(sfx_inputs)
+    spec["runtime_sfx_missing"] = list(runtime_sfx_missing)
+
     bgm_index = None
     if config.get("bgm_rel_path"):
         # 走到这里 BGM 已由 verify_frozen_bgm 校验过；若仍读不到，说明渲染期间
@@ -1487,9 +1888,13 @@ def _segment_args(
         video_input=video_index,
         silent_input=silent_index,
         voice_input=voice_index,
+        sfx_inputs=sfx_inputs,
         bgm_input=bgm_index,
         subtitle_input=subtitle_index,
         bgm_volume=float(config.get("bgm_volume") or 0.18),
+        sfx_volume=sfx_volume,
+        duck_bgm=_config_duck_bgm(config),
+        duck_available=bool(config.get("duck_available", True)),
     )
     args += ["-filter_complex", graph, "-map", f"[{video_label}]",
              "-map", f"[{audio_label}]"]
@@ -1530,6 +1935,21 @@ def _file_fingerprint(path: Path | None) -> str | None:
         return None
 
 
+def _segment_duck_mode(config: dict, spec: dict | None = None) -> str:
+    """该片段的 BGM 闪避实际模式（**纯函数**，manifest / 缓存键共用同一口径）。"""
+    spec = spec or {}
+    return ff.bgm_duck_mode(
+        duck_bgm=_config_duck_bgm(config),
+        duck_available=bool(config.get("duck_available", True)),
+        has_voice=bool(
+            spec.get("voice_rel_path") and _has_spoken_text(
+                spec.get("dialogue"), spec.get("audio_lines")
+            )
+        ),
+        has_bgm=bool(config.get("bgm_rel_path")),
+    )
+
+
 def _segment_cache_key(spec: dict, config: dict, *, index: int, last: bool) -> str:
     """片段缓存键（**纯函数**）：同内容 + 同参数 → 同键，任何一项变化都会换键。
 
@@ -1550,7 +1970,8 @@ def _segment_cache_key(spec: dict, config: dict, *, index: int, last: bool) -> s
         media.resolve(str(config["bgm_rel_path"])) if config.get("bgm_rel_path") else None
     )
     payload = {
-        "v": 1,  # 键格式版本：算法升级时整体失效，避免复用旧口径的片段
+        "v": 3,  # 键格式版本：算法升级时整体失效，避免复用旧口径的片段
+        # （v3：音效链加入 adelay、manifest 增加 bgm_duck/sfx_count 字段）
         "source_kind": spec.get("source_kind"),
         "source_sha256": _file_fingerprint(source),
         "segment_duration": round(float(spec["segment_duration"]), 3),
@@ -1569,6 +1990,14 @@ def _segment_cache_key(spec: dict, config: dict, *, index: int, last: bool) -> s
         "subtitle": spec.get("subtitle") or "",
         "subtitle_mode": str(config.get("subtitle_mode") or "burned"),
         "burned": bool(config.get("subtitle_mode") == "burned"),
+        # ---- T17 多轨混音：任何一项失效都会让旧片段「听感不对」而必须重渲。
+        # 结构化音频行（含旁白/内心独白）决定配音内容与烧录字幕文本；
+        "audio_lines": _lines_for_cache(spec.get("audio_lines")),
+        # 音效 tags + asset_id + 文件内容 SHA256：局部换音效/改标签必须换键；
+        "sfx": _sfx_cache_entries(spec),
+        "sfx_volume": round(_config_sfx_volume(config), 4),
+        # 闪避模式决定 BGM 的实际响度包络，必须进键（回退档不能复用闪避档片段）。
+        "bgm_duck": _segment_duck_mode(config, spec),
     }
     digest = hashlib.sha256(
         json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
@@ -1970,6 +2399,26 @@ def run_job(job_id: str) -> None:
                 "并在同目录保留 episode.srt（可用 FFMPEG_SUBTITLE_FONT 指定字体）"
             )
 
+        # 整集音效事实（T17）：以冻结快照为准，统计「混入 / 未命中」的条目数。
+        # 缺失音效不阻断导出，但必须在交付 notes 里可见；
+        # 一镜都没有音效时**不写任何提示**（无音效是正常状态，不是降级）。
+        sfx_resolved = sum(int(item.get("sfx_count") or 0) for item in specs)
+        sfx_unresolved = sum(
+            int((item.get("sfx") or {}).get("unresolved_count") or 0)
+            for item in specs
+        )
+        if sfx_resolved or sfx_unresolved:
+            notes.append(
+                f"镜头音效：已混入 {sfx_resolved} 条，未命中/不可用 "
+                f"{sfx_unresolved} 条（音效独立音量 "
+                f"{_config_sfx_volume(config):.2f}）"
+            )
+        if sfx_unresolved:
+            notes.append(
+                f"{DEGRADATION_SFX_MISSING}：有 {sfx_unresolved} 条镜头音效未混入成片，"
+                "请到音效库补齐或移除对应标签后重新导出"
+            )
+
         weights = _segment_weights(specs)
         total = sum(weights)
         workdir = ff.make_workdir(temp_dir(), prefix=f"export_{job.id[-8:]}_")
@@ -2006,6 +2455,44 @@ def run_job(job_id: str) -> None:
             else:
                 rerendered_shot_count += 1
             segments.append(segment)
+            # 逐镜记录**运行时**多轨事实：音效实际混入条数、BGM 闪避是否生效。
+            # 渲染期才发现音效文件丢失时，运行期缺失清单会由 _segment_args 写进
+            # spec["runtime_sfx_missing"]，这里必须把它升级成 degradations，
+            # 否则「体检时命中、渲染时丢失」会静默变成没有音效的成片。
+            degradations = list(spec.get("degradations") or [])
+            degradation_labels = list(spec.get("degradation_labels") or [])
+            if spec.get("runtime_sfx_missing"):
+                for missing in spec["runtime_sfx_missing"]:
+                    notes.append(
+                        f"镜头 {spec['shot_index']} 的音效「{missing.get('tag')}」"
+                        f"未混入成片：{missing.get('reason')}"
+                        f"（{DEGRADATION_SFX_MISSING}）"
+                    )
+                if DEGRADATION_SFX_MISSING not in degradations:
+                    degradations.append(DEGRADATION_SFX_MISSING)
+                if DEGRADATION_SFX_MISSING not in degradation_labels:
+                    degradation_labels.append(
+                        DEGRADATION_LABELS[DEGRADATION_SFX_MISSING]
+                    )
+            # manifest 的 ``sfx`` / ``sfx_count`` 必须反映**成片里真实存在的音效**：
+            # 运行期丢失的条目从 resolved 降级为 file_missing（机读状态就是事实），
+            # 未命中条数与计数同步更新，避免「体检命中、成片无声」自相矛盾。
+            sfx_summary = spec.get("sfx") or {}
+            if spec.get("runtime_sfx_missing"):
+                sfx_summary = _apply_runtime_sfx_missing(
+                    sfx_summary, spec["runtime_sfx_missing"]
+                )
+            runtime_sfx_count = spec.get("runtime_sfx_count")
+            if runtime_sfx_count is None:
+                runtime_sfx_count = int(sfx_summary.get("resolved_count") or 0)
+            runtime_sfx_count = int(runtime_sfx_count)
+            duck = _segment_duck_mode(config, spec)
+            if duck == ff.BGM_DUCK_FALLBACK and ff.BGM_DUCK_FALLBACK_NOTE not in notes:
+                # 闪避滤镜缺失：BGM 仍以固定音量出声，但必须显式记一笔降级。
+                notes.append(
+                    f"镜头 {spec['shot_index']}：{ff.BGM_DUCK_FALLBACK_NOTE}"
+                    f"（bgm_duck={ff.BGM_DUCK_FALLBACK}）"
+                )
             manifest.append(
                 {
                     **spec,
@@ -2013,6 +2500,13 @@ def run_job(job_id: str) -> None:
                     "material_used": spec["source_kind"],
                     "cache_key": cache_key,
                     "reused_from_cache": from_cache,
+                    # 音效：以渲染期实际混入的条数与逐条状态为准（缓存复用同理，
+                    # 缓存命中说明成片与该状态一一对应）。
+                    "sfx": sfx_summary,
+                    "sfx_count": runtime_sfx_count,
+                    "bgm_duck": duck,
+                    "degradations": degradations,
+                    "degradation_labels": degradation_labels,
                 }
             )
             # 与渲染期进度共用同一权重口径（镜头时长），避免「镜头间跳变/停滞」。

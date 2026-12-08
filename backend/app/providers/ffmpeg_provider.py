@@ -612,6 +612,123 @@ def concat_list_content(paths: Iterable[Path | str]) -> str:
     return "\n".join(lines) + "\n"
 
 
+#: 镜头音效默认独立音量（0–1）：清晰呈现环境/动作音效，但不抢台词人声。
+DEFAULT_SFX_VOLUME = 0.5
+
+#: BGM 闪避（sidechaincompress）默认参数：配音出现时压低 BGM，台词结束后平滑恢复。
+BGM_DUCK_THRESHOLD = 0.02
+BGM_DUCK_RATIO = 8
+BGM_DUCK_ATTACK_MS = 20
+BGM_DUCK_RELEASE_MS = 300
+
+#: 闪避**生效**的机器可读标记（写进 manifest 的 ``bgm_duck`` 字段）。
+BGM_DUCK_SIDECHAIN = "sidechaincompress"
+#: 闪避滤镜不可用时的显式回退标记：BGM 仍以固定音量出声，绝不静默变无声。
+BGM_DUCK_FALLBACK = "fallback_volume"
+#: 没有启用闪避（无配音 / 无 BGM / 用户关闭闪避）。
+BGM_DUCK_OFF = "off"
+
+
+#: 闪避滤镜不可用时写进交付 notes 的固定说明（显式降级，绝不静默）。
+BGM_DUCK_FALLBACK_NOTE = (
+    "本机 ffmpeg 缺少 sidechaincompress 闪避滤镜，BGM 未做自动闪避，"
+    "已按固定音量作为底层输出（配音仍完整混入）"
+)
+
+
+def duck_filter(voice_label: str, bgm_label: str) -> str:
+    """生成「配音出现时压低 BGM」的 sidechaincompress 闪避链（纯函数）。
+
+    ``voice_label`` 是配音总线的 ``asplit`` 侧链副本标签，``bgm_label`` 是
+    BGM 原始标签；输出标签为 ``<bgm_label>_duck``，调用方据此继续下游混音。
+    参数（threshold/ratio/attack/release）取自「人声一开口就让位、台词结束
+    0.3 秒内平滑恢复」的听感值，全部来自模块常量，便于统一调参。
+    """
+    return (
+        f"[{voice_label}][{bgm_label}]sidechaincompress="
+        f"threshold={BGM_DUCK_THRESHOLD}:ratio={BGM_DUCK_RATIO}:"
+        f"attack={BGM_DUCK_ATTACK_MS}:release={BGM_DUCK_RELEASE_MS}:"
+        f"makeup=1[{bgm_label}_duck]"
+    )
+
+
+def _sfx_level_pairs(
+    sfx_inputs: Sequence[int | tuple[int, float]] | None,
+    default_level: float,
+) -> list[tuple[int, float]]:
+    """把 ``sfx_inputs`` 规整成 ``[(输入序号, 音量)]``（纯函数，去重保序）。
+
+    每个元素可以是输入序号 ``int``（音量取 ``default_level``），也可以是
+    ``(输入序号, 音量)`` 二元组。同一输入序号只保留第一次出现——同一音效文件
+    被多个标签命中时不应重复叠加，否则音量会翻倍。
+    """
+    pairs: list[tuple[int, float]] = []
+    seen: set[int] = set()
+    for item in sfx_inputs or ():
+        if item is None:
+            continue
+        if isinstance(item, (tuple, list)):
+            index = int(item[0])
+            raw_level = item[1] if len(item) > 1 and item[1] is not None else default_level
+        else:
+            index = int(item)
+            raw_level = default_level
+        if index in seen:
+            continue
+        seen.add(index)
+        pairs.append((index, max(0.0, min(1.0, float(raw_level)))))
+    return pairs
+
+
+def bgm_duck_mode(*, duck_bgm: bool, duck_available: bool,
+                  has_voice: bool, has_bgm: bool) -> str:
+    """判断本次片段 BGM 闪避的实际模式（纯函数，写入 manifest 供事后核对）。
+
+    * 无 BGM 或无配音 → :data:`BGM_DUCK_OFF`（没有可闪避的组合）；
+    * 启用闪避且本机 ffmpeg 支持 ``sidechaincompress`` → :data:`BGM_DUCK_SIDECHAIN`；
+    * 启用闪避但滤镜缺失 / 用户关闭 → :data:`BGM_DUCK_FALLBACK`：
+      BGM 照常以固定音量出声，但**必须**在 manifest 里显式标注这是降级。
+    """
+    if not has_bgm or not has_voice:
+        return BGM_DUCK_OFF
+    if duck_bgm and duck_available:
+        return BGM_DUCK_SIDECHAIN
+    return BGM_DUCK_FALLBACK
+
+
+def segment_audio_plan(
+    *,
+    has_voice: bool,
+    has_bgm: bool,
+    duck_bgm: bool,
+    duck_available: bool,
+    sfx_count: int = 0,
+) -> dict:
+    """单个片段的多轨音源规划（**纯函数**，manifest / 缓存键 / notes 共用口径）。
+
+    返回::
+
+        {"bgm_duck": "sidechaincompress"|"fallback_volume"|"off",
+         "sfx_count": n,          # 实际混入的音效条数（missing 的不算）
+         "duck_note": str|None}   # 只有回退时才给出中文说明
+
+    为什么单独抽出来：滤镜串只是「怎么做」，而 ``bgm_duck`` 是**产物事实**，
+    必须能被逐镜记录、被缓存键感知、被交付 notes 解释；三者共用同一个判定，
+    才不会出现「滤镜走了别路、manifest 却写着闪避生效」的自相矛盾。
+    """
+    mode = bgm_duck_mode(
+        duck_bgm=duck_bgm,
+        duck_available=duck_available,
+        has_voice=has_voice,
+        has_bgm=has_bgm,
+    )
+    return {
+        "bgm_duck": mode,
+        "sfx_count": max(0, int(sfx_count or 0)),
+        "duck_note": BGM_DUCK_FALLBACK_NOTE if mode == BGM_DUCK_FALLBACK else None,
+    }
+
+
 def segment_filtergraph(
     video_chain: str,
     duration: float,
@@ -619,57 +736,96 @@ def segment_filtergraph(
     video_input: int = 0,
     silent_input: int | None = None,
     voice_input: int | None = None,
+    sfx_inputs: Sequence[int | tuple[int, float]] | None = None,
     bgm_input: int | None = None,
     subtitle_input: int | None = None,
     bgm_volume: float = 0.18,
+    sfx_volume: float = DEFAULT_SFX_VOLUME,
+    duck_bgm: bool = True,
+    duck_available: bool = True,
 ) -> tuple[str, str, str]:
     """构造单个镜头片段的 ``-filter_complex``，返回 ``(graph, 视频标签, 音频标签)``。
 
-    为什么静音底轨也要一起混：
-        ``amix`` 的音量归一化行为在 ffmpeg 5.1 之前不存在（``normalize`` 选项
-        是后加的）。这里统一显式给定音量并传 ``normalize=0``，保证「人声保持
-        原始音量、BGM 按配置压低」，不因混音路数变化而忽大忽小。
+    多轨混音架构（T17）：
+        * 配音总线（``voice_input``，已包含本镜全部对白 + 旁白行）保持原始人声音量；
+        * 0..N 条镜头音效（``sfx_inputs``）各自按独立音量调整后叠加：每个元素可以是
+          输入序号 ``int``（音量取 ``sfx_volume``）或 ``(输入序号, 音量)`` 二元组；
+        * 整集 BGM（``bgm_input``）按 ``bgm_volume`` 压低作为底层；当同时存在配音与
+          BGM 且启用 ``duck_bgm``（且 ``duck_available`` 为真）时，用 ``asplit=2``
+          复制配音总线作为 ``sidechaincompress`` 侧链控制信号，使配音出现时 BGM
+          自动闪避、台词结束后平滑恢复；
+        * 所有音轨先 ``apad`` 补齐并统一 ``atrim`` 到镜头时长，再经
+          ``amix(normalize=0) + alimiter`` 混音，防止路数变化导致人声忽大忽小或削波。
 
-    * 输入编号由调用方决定（本函数只拼滤镜串），因此一套代码覆盖
-      「有/无配音」「有/无 BGM」「烧录/不烧录字幕」全部组合；
-    * 所有音轨先 ``apad`` 成无限长，再统一 ``atrim`` 到镜头时长。调用方保证
-      镜头时长不短于配音时长（台词不被截断），这里只负责补齐静音。
+    * 输入编号由调用方决定（本函数只拼滤镜串），覆盖
+      「有/无配音」「0..N 条音效」「有/无 BGM」「烧录/不烧录字幕」全部组合。
+    * ``duck_available=False`` 表示本机 ffmpeg 不支持 ``sidechaincompress``：
+      此时显式回退为固定音量（BGM 照常出声），并由调用方在 manifest 记
+      ``bgm_duck=fallback_volume`` 降级，**绝不静默丢掉 BGM 声音**。
     """
     seconds = max(0.1, float(duration))
+    trim_tail = f"atrim=duration={seconds:.3f},asetpts=PTS-STARTPTS"
     chains: list[str] = [f"[{video_input}:v]{video_chain}[v0]"]
     video_label = "v0"
     if subtitle_input is not None:
         chains.append(f"[v0][{subtitle_input}:v]overlay=0:0:format=auto[vout]")
         video_label = "vout"
 
+    should_duck = bool(
+        duck_bgm and duck_available
+        and voice_input is not None and bgm_input is not None
+    )
     sources: list[str] = []
     if silent_input is not None:
-        chains.append(
-            f"[{silent_input}:a]{audio_pad_filter()},"
-            f"atrim=duration={seconds:.3f},asetpts=PTS-STARTPTS[bed]"
-        )
+        chains.append(f"[{silent_input}:a]{audio_pad_filter()},{trim_tail}[bed]")
         sources.append("[bed]")
     if voice_input is not None:
-        chains.append(f"[{voice_input}:a]{audio_pad_filter()}[vox]")
+        if should_duck:
+            chains.append(
+                f"[{voice_input}:a]{audio_pad_filter()},{trim_tail},"
+                "asplit=2[vox][vox_sc]"
+            )
+        else:
+            chains.append(f"[{voice_input}:a]{audio_pad_filter()},{trim_tail}[vox]")
         sources.append("[vox]")
+
+    default_level = max(0.0, min(1.0, float(sfx_volume)))
+    for idx, (sfx_in, level) in enumerate(_sfx_level_pairs(sfx_inputs, default_level)):
+        label = f"sfx{idx}"
+        # adelay=0|0：音效显式对齐到片段起点（每个声道 0ms）。看似恒等，但它锁定了
+        # 「音效永远从这一镜的 0 秒开始」的口径——未来若改为按台词时间码插入，
+        # 只改这里的毫秒值即可，不必重排整条 amix 链。
+        chains.append(
+            f"[{sfx_in}:a]adelay=0|0,volume={level:.3f},{audio_pad_filter()},"
+            f"{trim_tail}[{label}]"
+        )
+        sources.append(f"[{label}]")
+
     if bgm_input is not None:
         level = max(0.0, min(1.0, float(bgm_volume)))
-        chains.append(f"[{bgm_input}:a]volume={level:.3f},{audio_pad_filter()}[bgm]")
+        if should_duck:
+            chains.append(
+                f"[{bgm_input}:a]volume={level:.3f},{audio_pad_filter()},"
+                f"{trim_tail}[bgm_raw]"
+            )
+            chains.append(duck_filter("vox_sc", "bgm_raw"))
+            chains.append("[bgm_raw_duck]anull[bgm]")
+        else:
+            chains.append(
+                f"[{bgm_input}:a]volume={level:.3f},{audio_pad_filter()},"
+                f"{trim_tail}[bgm]"
+            )
         sources.append("[bgm]")
 
     if not sources:
-        raise ValueError("片段至少需要一条音源（静音底轨 / 配音 / 背景音乐）")
+        raise ValueError("片段至少需要一条音源（静音底轨 / 配音 / 音效 / 背景音乐）")
     if len(sources) == 1:
-        chains.append(
-            f"{sources[0]}atrim=duration={seconds:.3f},"
-            f"asetpts=PTS-STARTPTS[aout]"
-        )
+        chains.append(f"{sources[0]}{trim_tail}[aout]")
     else:
         chains.append(
             "".join(sources)
             + f"amix=inputs={len(sources)}:duration=first:dropout_transition=0:"
-            f"normalize=0,alimiter=limit=0.95,"
-            f"atrim=duration={seconds:.3f},asetpts=PTS-STARTPTS[aout]"
+            f"normalize=0,alimiter=limit=0.95,{trim_tail}[aout]"
         )
     return ";".join(chains) + ";", video_label, "aout"
 
@@ -768,6 +924,12 @@ def mix_voice_into_video(
 
 
 __all__ = [
+    "BGM_DUCK_ATTACK_MS",
+    "BGM_DUCK_FALLBACK_NOTE",
+    "BGM_DUCK_RATIO",
+    "BGM_DUCK_RELEASE_MS",
+    "BGM_DUCK_THRESHOLD",
+    "DEFAULT_SFX_VOLUME",
     "FFmpegCancelled",
     "FFmpegError",
     "FFmpegUnavailable",
@@ -797,6 +959,7 @@ __all__ = [
     "preview_mix_args",
     "resolve_subtitle_font",
     "run",
+    "segment_audio_plan",
     "segment_filtergraph",
     "wrap_subtitle_text",
 ]
