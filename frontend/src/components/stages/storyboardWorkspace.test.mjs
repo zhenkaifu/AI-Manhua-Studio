@@ -28,8 +28,11 @@ import {
   SHOT_DRAFT_FIELDS,
   SHOT_VOICE_STATUS,
   STORYBOARD_TABS,
+  buildShotLinesPayload,
   buildShotVoiceLinkMap,
+  derivedDialogue,
   isShotDraftDirty,
+  normalizeLineState,
   normalizeShotVoiceLink,
   resolveStoryboardTab,
   resolveVoiceJumpTarget,
@@ -1275,4 +1278,556 @@ test('StoryboardStage：多镜脏状态保存按钮安全包装、精准写回�
   );
   assert.match(goTabBody, /if \(saving\.value\) return false/, '保存进行中必须拦住重复切页，防止并发双写');
   assert.match(goTabBody, /if \(props\.episodeId !== startEpisodeId\) return false/, '自动保存期间若已切集，不得污染新剧集子步骤');
+});
+
+// =====================================================================
+// T18 · 分镜配音面板升级：逐行台词/旁白编辑、分角色音色与音效选择试听
+// =====================================================================
+//
+// 为什么用 `import * as` 而不是具名导入：
+//   T18 的四个新纯函数与业务侧（L3A）是并行开发的。若用具名导入，任一
+//   符号缺失都会让**整个模块**在求值期抛 SyntaxError，从而把上面已有的
+//   75 条基线用例一起打挂——失败会互相掩盖，也违反「不得弱化既有测试」。
+//   命名空间导入让缺失符号只精准炸在下述 requireFn() 处，报错直接点名缺
+//   哪个函数：既不误伤基线，也不做「缺失即跳过」的假通过。
+import * as workspace from './storyboardWorkspace.js';
+
+const PANEL_FILE = fileURLToPath(new URL('../ShotVoicePanel.vue', import.meta.url));
+const API_FILE = fileURLToPath(new URL('../../services/api.js', import.meta.url));
+
+/** 断言 T18 契约函数已真实导出；刻意不 skip，避免零断言假通过。 */
+function requireFn(name) {
+  const fn = workspace[name];
+  assert.equal(
+    typeof fn,
+    'function',
+    `storyboardWorkspace.js 必须导出纯函数 ${name}（T18 语音面板逐行编辑/音效归一化的唯一口径来源）`
+  );
+  return fn;
+}
+
+// --------------------------------------------------------------- 夹具
+
+/**
+ * 后端 ShotOut 的真实结构（照抄 backend/app/schemas/episode.py:ShotOut）。
+ * lines 元素照抄 AudioLineIn：type 只有 dialogue/narration，
+ * narration + character = 内心独白，narration 无 character = 纯旁白。
+ */
+function shotOut(overrides = {}) {
+  return {
+    id: 'shot_t18',
+    episode_id: 'ep_t18',
+    shot_index: 1,
+    duration: 5,
+    scene: '雨夜天台',
+    camera: '中景',
+    characters: ['林墨'],
+    action: '林墨握紧伞柄',
+    dialogue: null,
+    lines: [],
+    sfx_tags: [],
+    visual_prompt: 'rainy rooftop, cinematic',
+    ...overrides,
+  };
+}
+
+/** 后端 resolve_shot_sfx 的真实响应结构（照抄 sfx_service.py:resolve_shot_sfx）。 */
+function sfxResolution(overrides = {}) {
+  return {
+    shot_id: 'shot_t18',
+    shot_index: 1,
+    tags: [],
+    items: [],
+    resolved_count: 0,
+    missing_count: 0,
+    file_missing_count: 0,
+    not_audio_count: 0,
+    unresolved_count: 0,
+    ok: true,
+    notes: [],
+    cache_key: 'k0',
+    ...overrides,
+  };
+}
+
+/** 从多种可能命名中取一个计数（数值或数组长度），取不到返回 undefined。 */
+function pickCount(target, names) {
+  for (const name of names) {
+    const value = name
+      .split('.')
+      .reduce((node, key) => (node == null ? node : node[key]), target);
+    if (typeof value === 'number' && Number.isFinite(value)) return value;
+    if (Array.isArray(value)) return value.length;
+  }
+  return undefined;
+}
+
+/**
+ * 取归一化音效结果的计数。
+ *
+ * 契约只规定「resolved/missing/file_missing 归一与计数」，未钉死命名，故
+ * 同时接受 camelCase / snake_case / counts.* / 数组长度四种自然写法；但
+ * **必须**取到数值，取不到即失败——绝不允许把「结构对不上」静默当成 0。
+ */
+function sfxCount(result, kind) {
+  const alias = {
+    resolved: ['resolvedCount', 'resolved_count', 'counts.resolved', 'counts.resolvedCount', 'resolved'],
+    missing: ['missingCount', 'missing_count', 'counts.missing', 'counts.missingCount', 'missing'],
+    fileMissing: [
+      'fileMissingCount',
+      'file_missing_count',
+      'counts.fileMissing',
+      'counts.file_missing',
+      'fileMissing',
+      'file_missing',
+    ],
+    unresolved: ['unresolvedCount', 'unresolved_count', 'counts.unresolved', 'counts.unresolvedCount', 'unresolved'],
+  }[kind];
+  const value = pickCount(result, alias);
+  assert.equal(
+    typeof value,
+    'number',
+    `normalizeSfxResolution 结果必须暴露 ${kind} 计数（面板要显示「缺失 N 条」）；当前结构：${JSON.stringify(result)}`
+  );
+  return value;
+}
+
+// ------------------------------------------- normalizeAudioLines（视图模型）
+
+test('T18 normalizeAudioLines：lines 逐行映射且字段齐全（type/character/text/voice/fallback_reason）', () => {
+  const normalizeAudioLines = requireFn('normalizeAudioLines');
+
+  const lines = normalizeAudioLines(
+    shotOut({
+      lines: [
+        { type: 'dialogue', character: '林墨', text: '伞给我。' },
+        { type: 'narration', character: '林墨', text: '他其实在发抖。' },
+        { type: 'narration', character: null, text: '雨更大了。' },
+      ],
+      sfx_tags: ['rain'],
+    })
+  );
+
+  assert.ok(Array.isArray(lines), 'normalizeAudioLines 必须返回数组');
+  assert.equal(lines.length, 3, '三条 lines 必须逐行映射，绝不能合并或丢弃旁白行');
+
+  // 顺序敏感：逐行编辑器按下标编辑，乱序会写错行。
+  assert.deepEqual(
+    lines.map((line) => line.text),
+    ['伞给我。', '他其实在发抖。', '雨更大了。'],
+    '必须保持后端下发顺序'
+  );
+
+  for (const [index, line] of lines.entries()) {
+    for (const field of ['type', 'character', 'text', 'voice', 'fallback_reason']) {
+      assert.ok(
+        field in line,
+        `第 ${index + 1} 行视图模型缺少字段 ${field}（契约：type/character/text/voice/fallback_reason）`
+      );
+    }
+  }
+
+  assert.equal(lines[0].type, 'dialogue');
+  assert.equal(lines[0].character, '林墨');
+  // narration 的 character 必须保留，否则「内心独白」会被误降级成「纯旁白」。
+  assert.equal(lines[1].character, '林墨', 'narration 带 character 时必须保留说话人');
+  assert.equal(lines[2].character, null, '纯旁白的 character 必须是 null，不能是空串');
+});
+
+test('T18 normalizeAudioLines：旧镜头无 lines 时从 dialogue 派生单行（绝不静默丢台词）', () => {
+  const normalizeAudioLines = requireFn('normalizeAudioLines');
+
+  const lines = normalizeAudioLines(shotOut({ dialogue: '林墨：风起了。', lines: [] }));
+
+  assert.equal(lines.length, 1, '旧数据必须派生出恰好一条行，否则整镜台词凭空消失');
+  assert.equal(lines[0].type, 'dialogue', '由 dialogue 派生的行类型应为 dialogue');
+  assert.ok(
+    String(lines[0].text || '').includes('风起了'),
+    `派生的行必须承载原文台词，实际：${JSON.stringify(lines[0])}`
+  );
+});
+
+test('T18 normalizeAudioLines：lines=[] 但 dialogue 存在时仍派生（与后端 normalize_audio_lines 口径一致）', () => {
+  const normalizeAudioLines = requireFn('normalizeAudioLines');
+
+  // 后端 normalize_audio_lines 对 [] 与 None 一视同仁，都会回落到 dialogue；
+  // 前端若把 [] 当「明确无台词」就会与落库结果打架。
+  const lines = normalizeAudioLines(shotOut({ dialogue: '旁白：夜深了。', lines: [] }));
+  assert.equal(lines.length, 1, 'lines=[] 且 dialogue 非空时必须回落派生，和后端落库结果保持一致');
+});
+
+test('T18 normalizeAudioLines：无台词无旁白返回空数组（空状态走「纯画面镜头」而非报错）', () => {
+  const normalizeAudioLines = requireFn('normalizeAudioLines');
+
+  const lines = normalizeAudioLines(shotOut({ dialogue: null, lines: [] }));
+  assert.deepEqual(lines, [], '既无 lines 也无 dialogue 时必须返回 []，由面板渲染「该镜为纯画面镜头」');
+});
+
+test('T18 normalizeAudioLines：空值/脏数据安全兜底，不抛异常（null 镜头与非数组 lines）', () => {
+  const normalizeAudioLines = requireFn('normalizeAudioLines');
+
+  assert.deepEqual(normalizeAudioLines(null), [], 'null 镜头必须安全返回 []');
+  assert.deepEqual(normalizeAudioLines(undefined), [], 'undefined 镜头必须安全返回 []');
+  assert.deepEqual(normalizeAudioLines({}), [], '缺字段镜头必须安全返回 []');
+
+  // 历史脏库可能把 lines 写成字符串。此时绝不能抛，且应回落 dialogue。
+  const dirty = normalizeAudioLines(shotOut({ lines: 'not-an-array', dialogue: '林墨：脏数据也要能编辑。' }));
+  assert.ok(Array.isArray(dirty), '非数组 lines 必须安全兜底为数组');
+  assert.equal(dirty.length, 1, '脏 lines 时必须回落到 dialogue 派生，不能整镜台词消失');
+
+  // 行级脏数据：null / 非对象都不能打断整份视图模型。
+  const dirtyRows = normalizeAudioLines(
+    shotOut({ lines: [null, 'oops', { type: 'dialogue', character: '林墨', text: '正常行' }] })
+  );
+  assert.ok(Array.isArray(dirtyRows), '行级脏数据不能让整份归一化抛异常');
+  assert.ok(
+    dirtyRows.some((line) => String(line.text || '').includes('正常行')),
+    '脏行必须被跳过，而合法的「正常行」必须保留'
+  );
+});
+
+// --------------------------------------------------------- lineTypeBadge（徽章）
+
+test('T18 lineTypeBadge：dialogue→对白、narration+character→内心、narration 无 character→旁白', () => {
+  const lineTypeBadge = requireFn('lineTypeBadge');
+
+  const dialogueBadge = lineTypeBadge({ type: 'dialogue', character: '林墨', text: '伞给我。' });
+  assert.match(String(dialogueBadge), /对白/, `对白行徽章应含「对白」，实际：${dialogueBadge}`);
+
+  // 内心独白：后端 type 只有 narration，是否「内心」完全取决于 character 是否存在。
+  const innerBadge = lineTypeBadge({ type: 'narration', character: '林墨', text: '他其实在发抖。' });
+  assert.match(String(innerBadge), /内心/, `narration+character 必须判为内心独白，实际：${innerBadge}`);
+
+  const narrationBadge = lineTypeBadge({ type: 'narration', character: null, text: '雨更大了。' });
+  assert.match(String(narrationBadge), /旁白/, `narration 无 character 必须判为旁白，实际：${narrationBadge}`);
+
+  // 空串 character 等价于无说话人（后端把空串归一化为 None）。
+  const blankCharacterBadge = lineTypeBadge({ type: 'narration', character: '', text: '雨更大了。' });
+  assert.match(String(blankCharacterBadge), /旁白/, `character 为空串时必须按纯旁白处理，实际：${blankCharacterBadge}`);
+});
+
+test('T18 lineTypeBadge：大小写/空白与未知类型安全兜底（不抛异常、不静默冒充对白）', () => {
+  const lineTypeBadge = requireFn('lineTypeBadge');
+
+  // 后端会 strip().lower()，但历史脏数据可能带大写或首尾空白。
+  assert.match(
+    String(lineTypeBadge({ type: ' NARRATION ', character: null, text: 'x' })),
+    /旁白/,
+    'type 的大小写与首尾空白必须归一化'
+  );
+  assert.match(
+    String(lineTypeBadge({ type: 'Dialogue', character: '林墨', text: 'x' })),
+    /对白/,
+    'dialogue 大小写不应影响徽章判定'
+  );
+
+  for (const bad of [null, undefined, {}, { type: 'sfx', text: 'boom' }]) {
+    const badge = lineTypeBadge(bad);
+    assert.equal(typeof badge, 'string', `未知行输入必须返回字符串徽章，实际：${JSON.stringify(bad)}`);
+    assert.ok(String(badge).length > 0, '徽章文案不得为空，否则面板会渲染出空白徽标');
+  }
+});
+
+// -------------------------------------------------- normalizeSfxResolution（音效）
+
+test('T18 normalizeSfxResolution：计数与后端字段逐一对齐（resolved/missing/file_missing）', () => {
+  const normalizeSfxResolution = requireFn('normalizeSfxResolution');
+
+  // 夹具照抄 resolve_shot_sfx 真实返回：
+  // rain 命中、thunder 未找到、door 命中但文件丢失、voice 命中但非音频。
+  const payload = sfxResolution({
+    tags: ['door', 'rain', 'thunder', 'voice'],
+    items: [
+      {
+        tag: 'door',
+        status: 'file_missing',
+        asset_id: 'asset_door',
+        file_path: null,
+        mime_type: 'audio/mpeg',
+        file_size: null,
+        message: '标签 door 对应的音效文件已丢失，请重新上传',
+      },
+      {
+        tag: 'rain',
+        status: 'resolved',
+        asset_id: 'asset_rain',
+        file_path: 'projects/p1/audio/rain.mp3',
+        mime_type: 'audio/mpeg',
+        file_size: 2048,
+        message: null,
+      },
+      {
+        tag: 'thunder',
+        status: 'missing',
+        asset_id: null,
+        file_path: null,
+        mime_type: null,
+        file_size: null,
+        message: '未找到标签 thunder 对应的音效，请上传或移除该标签',
+      },
+      {
+        tag: 'voice',
+        status: 'not_audio',
+        asset_id: 'asset_voice',
+        file_path: null,
+        mime_type: 'image/png',
+        file_size: 1024,
+        message: '标签 voice 对应的素材不是音频文件，请更换为音频素材',
+      },
+    ],
+    resolved_count: 1,
+    missing_count: 1,
+    file_missing_count: 1,
+    not_audio_count: 1,
+    unresolved_count: 3,
+    ok: false,
+    notes: ['未找到标签 thunder 对应的音效，请上传或移除该标签'],
+    cache_key: 'k1',
+  });
+
+  const result = normalizeSfxResolution(payload);
+
+  assert.equal(sfxCount(result, 'resolved'), payload.resolved_count, 'resolved 计数必须与后端 resolved_count 完全一致');
+  assert.equal(sfxCount(result, 'missing'), payload.missing_count, 'missing 计数必须与后端 missing_count 完全一致');
+  assert.equal(
+    sfxCount(result, 'fileMissing'),
+    payload.file_missing_count,
+    'file_missing 计数必须与后端 file_missing_count 完全一致'
+  );
+
+  // 归一化后仍必须能定位「缺失的是哪个标签」，否则面板无法给出「去上传音效」引导。
+  const serialized = JSON.stringify(result);
+  assert.ok(serialized.includes('thunder'), '必须保留缺失标签名，供面板指引用户上传对应音效');
+  assert.ok(
+    serialized.includes('音效'),
+    '必须保留后端中文可操作提示（如「请上传…音效」），否则缺失警示只剩标签名'
+  );
+});
+
+test('T18 normalizeSfxResolution：空/缺失载荷不伪造命中（全 0 计数 + ok 为真）', () => {
+  const normalizeSfxResolution = requireFn('normalizeSfxResolution');
+
+  for (const empty of [null, undefined, sfxResolution()]) {
+    const result = normalizeSfxResolution(empty);
+    assert.equal(sfxCount(result, 'resolved'), 0, '无载荷时 resolved 必须是 0');
+    assert.equal(sfxCount(result, 'missing'), 0, '无标签时不得凭空报 missing');
+    assert.equal(sfxCount(result, 'fileMissing'), 0, '无载荷时 file_missing 必须是 0');
+    assert.equal(result.ok, true, '无音效标签的镜头应视为 ok=true（空状态不是错误）');
+  }
+});
+
+test('T18 normalizeSfxResolution：未知状态不得被当成命中（禁止静默绿灯）', () => {
+  const normalizeSfxResolution = requireFn('normalizeSfxResolution');
+
+  const result = normalizeSfxResolution(
+    sfxResolution({
+      tags: ['weird'],
+      items: [
+        {
+          tag: 'weird',
+          status: 'pending_something',
+          asset_id: null,
+          file_path: null,
+          mime_type: null,
+          file_size: null,
+          message: null,
+        },
+      ],
+      resolved_count: 0,
+      missing_count: 0,
+      file_missing_count: 0,
+      not_audio_count: 0,
+      unresolved_count: 1,
+      ok: false,
+      notes: [],
+    })
+  );
+
+  assert.equal(sfxCount(result, 'resolved'), 0, '未知状态绝不能计入 resolved');
+  // 未知状态必须落到 unresolved，避免面板显示「全部命中」而实际放不出声音。
+  const unresolved = pickCount(result, [
+    'unresolvedCount',
+    'unresolved_count',
+    'counts.unresolved',
+    'counts.unresolvedCount',
+    'unresolved',
+  ]);
+  if (unresolved !== undefined) {
+    assert.equal(unresolved, 1, '未知状态必须计入 unresolved，让面板显示缺失警示');
+  }
+  assert.equal(result.ok, false, '存在未解析标签时 ok 必须为 false');
+});
+
+// ------------------------------------------------ canGenerateLinesVoice（前置条件）
+
+test('T18 canGenerateLinesVoice：存在可合成行才允许生成，空态/纯空白必须禁用', () => {
+  const canGenerateLinesVoice = requireFn('canGenerateLinesVoice');
+
+  assert.equal(
+    canGenerateLinesVoice(shotOut({ lines: [{ type: 'dialogue', character: '林墨', text: '伞给我。' }] })),
+    true,
+    '有对白行时必须允许生成配音'
+  );
+
+  assert.equal(
+    canGenerateLinesVoice(shotOut({ lines: [{ type: 'narration', character: null, text: '雨更大了。' }] })),
+    true,
+    '只有旁白行时也必须允许生成（旁白需要配音）'
+  );
+
+  assert.equal(
+    canGenerateLinesVoice(shotOut({ dialogue: '林墨：风起了。', lines: [] })),
+    true,
+    '旧镜头仅有 dialogue 时必须允许生成，否则老数据全部变成死按钮'
+  );
+
+  assert.equal(
+    canGenerateLinesVoice(shotOut({ lines: [{ type: 'dialogue', character: '林墨', text: '   ' }] })),
+    false,
+    '纯空白文本不可合成，必须禁用生成按钮'
+  );
+
+  assert.equal(
+    canGenerateLinesVoice(shotOut({ lines: [], dialogue: null })),
+    false,
+    '无行时禁用生成（验收要求：无行时禁用生成）'
+  );
+
+  assert.equal(canGenerateLinesVoice(null), false, 'null 镜头必须安全返回 false，不能抛异常');
+  assert.equal(canGenerateLinesVoice({}), false, '缺字段镜头必须安全返回 false');
+});
+
+// ------------------------------------------------- 面板 / API 接线静态契约
+
+test('T18 api.js：新增音效解析、音效库列表与行更新三个封装，且打到真实后端路由', () => {
+  const apiSource = readFileSync(API_FILE, 'utf8');
+
+  assert.match(apiSource, /getShotSfxResolution/, 'api.js 必须提供 getShotSfxResolution（GET /shots/{id}/sfx-resolution）');
+  assert.match(apiSource, /listSfxAssets/, 'api.js 必须提供 listSfxAssets（项目音效库列表）');
+  assert.match(apiSource, /updateShotAudioLines/, 'api.js 必须提供 updateShotAudioLines（提交 lines/sfx）');
+
+  // 路由真实性：后端 assets.py 实际暴露 /shots/{id}/sfx-resolution。
+  assert.match(
+    apiSource,
+    /\/shots\/\$\{[^}]+\}\/sfx-resolution/,
+    'getShotSfxResolution 必须调用 /shots/{id}/sfx-resolution，不能自造不存在的路由'
+  );
+  // 后端实际是 /projects/{id}/sfx-assets；容忍 /sfx 前缀，但必须指向真实音效库入口。
+  assert.match(
+    apiSource,
+    /\/projects\/\$\{[^}]+\}\/sfx/,
+    'listSfxAssets 必须调用 /projects/{id}/sfx(-assets)，与后端 assets.py 路由保持一致'
+  );
+});
+
+test('T18 ShotVoicePanel.vue：逐行编辑/音效/试听全部接到真实纯函数与 API，无死按钮', () => {
+  const panelSource = readFileSync(PANEL_FILE, 'utf8');
+
+  // 1) 必须复用 storyboardWorkspace 的归一化口径，禁止面板内另写一套 mappings。
+  assert.match(
+    panelSource,
+    /from '@\/components\/stages\/storyboardWorkspace(?:\.js)?'/,
+    'ShotVoicePanel 必须从 storyboardWorkspace 引入归一化纯函数'
+  );
+  for (const fn of ['normalizeAudioLines', 'lineTypeBadge', 'normalizeSfxResolution', 'canGenerateLinesVoice']) {
+    assert.match(panelSource, new RegExp(fn), `ShotVoicePanel 必须使用纯函数 ${fn}，保证与契约测试同一口径`);
+  }
+
+  // 2) 三个 T18 API 必须真实接线（禁止只声明不调用）。
+  for (const apiFn of ['getShotSfxResolution', 'listSfxAssets', 'updateShotAudioLines']) {
+    assert.match(panelSource, new RegExp(`api\\.${apiFn}\\(`), `ShotVoicePanel 必须以 api.${apiFn}() 真实调用`);
+  }
+
+  // 3) 生成按钮前置条件必须绑定 canGenerateLinesVoice（禁止死按钮 / 永远可点）。
+  assert.match(
+    panelSource,
+    /:disabled="[^"]*(?:canGenerateLinesVoice|canGenerate)/,
+    '生成配音按钮的 disabled 必须绑定 canGenerateLinesVoice（或其 canGenerate* 计算属性），无台词镜头不得可点'
+  );
+
+  // 4) 试听必须使用真实 audio 元素（试听不是假按钮）。
+  assert.match(panelSource, /<audio/, '音效/音色试听必须渲染真实 <audio> 元素');
+
+  // 5) 验收点名的两类引导与空状态文案必须存在。
+  assert.match(panelSource, /去上传音效/, '未命中音效标签必须提供「去上传音效」引导');
+  assert.match(panelSource, /去补角色档案/, '说话人无角色档案时必须提供「去补角色档案」链接');
+  assert.match(panelSource, /纯画面镜头/, '无台词无旁白无音效时必须给出「该镜为纯画面镜头」说明而非报错');
+});
+
+test('T18 normalizeLineState：failed/cancelled 必须透出失败态，不得折叠成「N 行待生成」', () => {
+  const plan = [
+    { source_index: 1, text: '走。' },
+    { source_index: 2, text: '雨停了。' },
+  ];
+  const failed = normalizeLineState({
+    status: 'failed',
+    line_plan: plan,
+    line_state: { total: 2, done: 0, pending: 0, status: 'failed', failed: true, failed_lines: 2, per_line_progress: false },
+  });
+  assert.equal(failed.failed, true, '后端显式 failed 必须被前端识别');
+  assert.equal(failed.pending, 0, '失败时不得再显示「N 行待生成」（那是掩盖异常分支）');
+  assert.equal(failed.failedLines, 2, '失败行数必须来自后端 failed_lines');
+
+  // 老后端（没有 failed 字段）也必须按 status 兜底识别，不得静默当成未开始
+  const legacyCancelled = normalizeLineState({
+    status: 'cancelled',
+    line_plan: plan,
+    line_state: { total: 2, done: 0, pending: 2, status: 'cancelled', per_line_progress: false },
+  });
+  assert.equal(legacyCancelled.failed, true);
+  assert.equal(legacyCancelled.pending, 0);
+
+  // 正常进行中仍然如实显示待生成行数
+  const running = normalizeLineState({
+    status: 'running',
+    line_plan: plan,
+    line_state: { total: 2, done: 0, pending: 2, status: 'running', failed: false, per_line_progress: false },
+  });
+  assert.equal(running.failed, false);
+  assert.equal(running.pending, 2);
+
+  // 无任务（空载荷）时不得伪造任何失败态
+  const empty = normalizeLineState(null);
+  assert.equal(empty.failed, false);
+  assert.equal(empty.total, 0);
+});
+
+test('T18 buildShotLinesPayload：显式清空 lines 不发 dialogue（原文由后端保留，不再靠前端回传）', () => {
+  // 清空台词行时只发 lines: []，绝不带上 dialogue 键——后端只在调用方显式
+  // 传 dialogue 时才改展示字段，因此前端不回传就意味着「保留作者原文」。
+  const cleared = buildShotLinesPayload([], ['rain']);
+  assert.deepEqual(cleared.lines, []);
+  assert.equal('dialogue' in cleared, false, '清空音频行不应连展示原文一起提交');
+  // lines=null 表示「本次不改音频行」，请求体里连 lines 键都不该出现
+  const sfxOnly = buildShotLinesPayload(null, ['door']);
+  assert.equal('lines' in sfxOnly, false);
+});
+
+test('T18 derivedDialogue：只收对白行，旁白不得混入展示原文（与后端 derive_dialogue 同口径）', () => {
+  // 面板保存时用它将「行 → dialogue」回写；若把旁白算进来，只剩旁白的镜头
+  // 会凭空多出一句台词，字幕/导出/「有没有台词」判断全部偏移。
+  assert.equal(
+    derivedDialogue([
+      { type: 'dialogue', character: '林昭', text: '你终于来了。' },
+      { type: 'narration', character: null, text: '雨点砸在伞面上。' },
+    ]),
+    '林昭：你终于来了。',
+  );
+  // 多条对白用「；」拼接（与后端一致）
+  assert.equal(
+    derivedDialogue([
+      { type: 'dialogue', character: '林昭', text: '走。' },
+      { type: 'dialogue', character: '沈青', text: '等一下。' },
+    ]),
+    '林昭：走。；沈青：等一下。',
+  );
+  // 只剩旁白 / 空输入 → null（显式清空展示字段，而不是保留过期旧对白）
+  assert.equal(derivedDialogue([{ type: 'narration', character: null, text: '风停了。' }]), null);
+  assert.equal(derivedDialogue([]), null);
+  assert.equal(derivedDialogue(null), null);
+  // 脏数据安全：缺 text 的行跳过，未知 type 不冒充对白
+  assert.equal(
+    derivedDialogue([{ type: 'dialogue', character: '林昭', text: '  ' }, { type: 'sing', text: 'x' }]),
+    null,
+  );
 });

@@ -472,3 +472,414 @@ export function resolveVoiceJumpTarget(shots, targetShotId) {
   if (!found) return '';
   return shotKey(found) || wanted;
 }
+
+// =====================================================================
+// T18 · 分镜配音面板：逐行台词/旁白视图模型 + 音效解析归一化
+// ---------------------------------------------------------------------
+// 为什么这些是「纯函数」而不是写在组件里：
+//   * 面板按行渲染并按下标回写，字段读错不会抛错，只会把旁白渲染成对白、
+//     把「缺失音效」渲染成绿灯——静默错，最难查；
+//   * 后端字段（lines / sfx_tags / resolved_count …）与面板视图模型之间
+//     只允许有一条映射口径，由 UI 契约测试锁死。
+// =====================================================================
+
+/** 行类型枚举：与后端 episode_service.normalize_audio_lines 保持一致。 */
+export const AUDIO_LINE_TYPES = ['dialogue', 'narration'];
+
+/** 音效标签解析状态：与后端 sfx_service 的四种状态逐字对齐。 */
+export const SFX_STATUS = {
+  RESOLVED: 'resolved',
+  MISSING: 'missing',
+  FILE_MISSING: 'file_missing',
+  NOT_AUDIO: 'not_audio',
+};
+
+/** 失败状态 → 面板中文标签（未知状态另走「未解析」分支，绝不伪装命中）。 */
+const SFX_STATUS_LABEL = {
+  [SFX_STATUS.MISSING]: '音效库缺失',
+  [SFX_STATUS.FILE_MISSING]: '文件丢失',
+  [SFX_STATUS.NOT_AUDIO]: '非音频素材',
+};
+
+/**
+ * 统一行类型（后端会 strip().lower()，历史脏数据可能带大写/空白）。
+ * 未知类型返回空串，由调用方决定兜底口径，绝不默认当成对白。
+ */
+export function normalizeLineType(value) {
+  const text = safeString(value).trim().toLowerCase();
+  return AUDIO_LINE_TYPES.includes(text) ? text : '';
+}
+
+/**
+ * 从结构化音频行派生展示用 `dialogue`（与后端 `episode_service.derive_dialogue` 同口径）。
+ *
+ * **只收对白行**：旁白 / 内心独白（narration）绝不进入 `dialogue`——下游配音、
+ * 字幕与导出都按「有没有台词」判断，把旁白混进来会凭空多出一句台词。
+ * 多条对白用 `；` 拼接，无对白返回 `null`（保存时随请求体显式下发 null，
+ * 后端据此把只剩旁白的镜头展示字段一并清空，不残留过期旧对白）。
+ *
+ * 注意与 `deriveLineFromDialogue` 方向相反：那个是「dialogue → 行」（旧数据
+ * 兼容），这个是「行 → dialogue」（保存时回写）。
+ */
+export function derivedDialogue(lines) {
+  const rows = Array.isArray(lines) ? lines : [];
+  const parts = rows
+    .filter((row) => row && typeof row === 'object')
+    .filter((row) => normalizeLineType(row.type) === 'dialogue')
+    .map((row) => {
+      const character = safeString(row.character).trim();
+      const text = safeString(row.text).trim();
+      if (!text) return '';
+      return character ? `${character}：${text}` : text;
+    })
+    .filter(Boolean);
+  return parts.length ? parts.join('；') : null;
+}
+
+/**
+ * 从旧 dialogue 字符串派生一行（与后端 normalize_audio_lines 同口径）。
+ *
+ * 拆成纯函数是为了让「面板展示」与「生成前置条件」共用一份判断：
+ * 旧剧集只有 dialogue 时，前端若把它当「无台词」，生成按钮会变成死按钮。
+ */
+export function deriveLineFromDialogue(dialogue) {
+  const text = safeString(dialogue).trim();
+  if (!text) return null;
+  // 兼容 "林墨：台词" / "林墨: 台词"，冒号前视为说话人。
+  const match = text.match(/^([^：:\n]{1,24})[：:]\s*(.+)$/s);
+  if (match) {
+    const character = match[1].trim();
+    const lineText = match[2].trim();
+    if (lineText) {
+      const isNarration = character === '旁白' || character.toLowerCase() === 'narrator';
+      return {
+        type: isNarration ? 'narration' : 'dialogue',
+        character: isNarration ? null : character,
+        text: lineText,
+      };
+    }
+  }
+  return { type: 'dialogue', character: null, text };
+}
+
+/**
+ * 面板音色值 → 可读标签。
+ *
+ * 音色列表来自 /voice-voices，但历史行里的 voice 可能只是名称字符串，也可能
+ * 整行没写；两种情况都必须给出显式文案（缺失即「未指定音色」），不允许渲染
+ * 成空单元格让人以为已配好。
+ */
+export function voiceLabel(voice) {
+  if (voice && typeof voice === 'object') {
+    return safeString(voice.name || voice.voice_name || voice.id || voice.voice_id) || '未指定音色';
+  }
+  return safeString(voice) || '未指定音色';
+}
+
+function normalizeVoiceValue(voice) {
+  if (voice === null || voice === undefined || voice === '') return '';
+  if (typeof voice === 'object') {
+    return safeString(voice.id || voice.voice_id || voice.name || voice.voice_name);
+  }
+  return safeString(voice);
+}
+
+/**
+ * 镜头 lines → 面板逐行视图模型。
+ *
+ * 每项固定包含 type/character/text/voice/fallback_reason（契约字段）以及：
+ *   * index：后端行下标（保存时按下标回写，不能用过滤后的数组下标）；
+ *   * id：稳定 key，避免编辑时输入框串行；
+ *   * badge：lineTypeBadge 的中文徽章；
+ *   * synthesizable：文本非空白且行类型合法，只有这些行会被真正配音；
+ *   * characterMissing：说话人无角色档案时的降级标记（由调用方档案表填充）。
+ *
+ * 空/脏输入一律返回 []：面板据空数组渲染「该镜为纯画面镜头」，不报错。
+ */
+export function normalizeAudioLines(shot, options = {}) {
+  const source = shot && typeof shot === 'object' ? shot : {};
+  const characterSet =
+    options && Array.isArray(options.characters)
+      ? new Set(options.characters.map((name) => safeString(name)))
+      : null;
+  const rawLines = Array.isArray(source.lines) ? source.lines : [];
+
+  const lines = [];
+  rawLines.forEach((raw, index) => {
+    if (!raw || typeof raw !== 'object') return; // 行级脏数据直接跳过，不打断整份视图
+    const type = normalizeLineType(raw.type);
+    const text = safeString(raw.text).trim();
+    const character = safeString(raw.character).trim() === '' ? null : safeString(raw.character).trim();
+    if (!type && !text) return; // 既无类型也无文本的行是纯噪声
+    const line = {
+      index,
+      type: type || 'narration',
+      character,
+      text,
+      voice: normalizeVoiceValue(raw.voice ?? raw.voice_id ?? raw.voice_name),
+      fallback_reason: safeString(raw.fallback_reason || raw.fallbackReason || raw.notice),
+    };
+    lines.push({ ...line, id: `line-${index}-${lines.length}`, derived: false });
+  });
+
+  // 与后端 normalize_audio_lines 一致：lines 为空（None / [] / 脏类型）时回落到 dialogue。
+  if (lines.length === 0) {
+    const derived = deriveLineFromDialogue(source.dialogue);
+    if (derived) {
+      lines.push({
+        index: 0,
+        id: 'line-0-derived',
+        type: derived.type,
+        character: derived.character,
+        text: derived.text,
+        voice: normalizeVoiceValue(source.recommended_voice || source.voice),
+        fallback_reason: '',
+        derived: true,
+      });
+    }
+  }
+
+  return lines.map((line) => ({
+    ...line,
+    badge: lineTypeBadge(line),
+    synthesizable: Boolean(line.text && line.text.trim()) && Boolean(normalizeLineType(line.type)),
+    characterMissing: Boolean(
+      characterSet && line.type === 'dialogue' && (!line.character || !characterSet.has(line.character))
+    ),
+  }));
+}
+
+/**
+ * 行类型徽章：dialogue → 对白；narration 有角色 → 内心独白；
+ * narration 无角色 → 旁白；未知/脏输入 → 未识别行（绝不冒充对白）。
+ */
+export function lineTypeBadge(line) {
+  const row = line && typeof line === 'object' ? line : {};
+  const type = normalizeLineType(row.type);
+  const character = safeString(row.character).trim();
+  if (type === 'dialogue') return '对白';
+  if (type === 'narration') return character ? '内心独白' : '旁白';
+  return '未识别行';
+}
+
+/**
+ * 后端 resolve_shot_sfx 响应 → 面板视图模型。
+ *
+ * 契约：resolved / missing / fileMissing / notAudio / unresolved 必须全部暴露
+ * 为**数值**的 camelCase 字段（UI 契约测试据此锁定）。关键防线：未知状态既
+ * 不能计入 resolved（假绿灯），也不能被丢弃——一律落进 unresolved 并让面板
+ * 给出「去上传音效」引导。计数优先采信后端下发的数值，缺失时才按行统计。
+ */
+export function normalizeSfxResolution(payload) {
+  const raw = payload && typeof payload === 'object' ? payload : {};
+  const rawItems = Array.isArray(raw.items) ? raw.items : [];
+
+  const items = rawItems
+    .filter((item) => item && typeof item === 'object')
+    .map((item) => {
+      const status = safeString(item.status).trim().toLowerCase();
+      const known = Object.values(SFX_STATUS).includes(status);
+      const tag = safeString(item.tag);
+      const resolved = status === SFX_STATUS.RESOLVED;
+      return {
+        tag,
+        status: known ? status : 'unresolved',
+        assetId: safeString(item.asset_id || item.assetId),
+        mimeType: safeString(item.mime_type || item.mimeType),
+        fileSize: typeof item.file_size === 'number' ? item.file_size : null,
+        message: safeString(item.message),
+        resolved,
+        label: resolved ? '命中' : SFX_STATUS_LABEL[status] || '未解析',
+      };
+    });
+
+  const pick = (backendKey, filter) => {
+    const value = raw[backendKey];
+    return typeof value === 'number' && Number.isFinite(value) && value >= 0
+      ? value
+      : items.filter(filter).length;
+  };
+
+  const counts = {
+    resolved: pick('resolved_count', (item) => item.status === SFX_STATUS.RESOLVED),
+    missing: pick('missing_count', (item) => item.status === SFX_STATUS.MISSING),
+    fileMissing: pick('file_missing_count', (item) => item.status === SFX_STATUS.FILE_MISSING),
+    notAudio: pick('not_audio_count', (item) => item.status === SFX_STATUS.NOT_AUDIO),
+    unresolved: pick('unresolved_count', (item) => item.status === 'unresolved'),
+  };
+
+  const tags =
+    Array.isArray(raw.tags) && raw.tags.length
+      ? raw.tags.map((tag) => safeString(tag)).filter(Boolean)
+      : items.map((item) => item.tag).filter(Boolean);
+
+  const resolvedTags = new Set(items.filter((item) => item.resolved).map((item) => item.tag));
+  // 未知状态必须让 ok=false，否则「部分标签解析不出声音」会被渲染成绿灯。
+  const ok =
+    tags.length === 0 ? true : tags.every((tag) => resolvedTags.has(tag)) && counts.unresolved === 0;
+
+  return {
+    shotId: safeString(raw.shot_id || raw.shotId),
+    tags,
+    items,
+    resolvedCount: counts.resolved,
+    missingCount: counts.missing,
+    fileMissingCount: counts.fileMissing,
+    notAudioCount: counts.notAudio,
+    unresolvedCount: counts.unresolved,
+    // 无标签镜头的空状态由 empty 表达（「该镜为纯画面镜头」），绝不报错。
+    empty: tags.length === 0,
+    ok,
+    notes: Array.isArray(raw.notes) ? raw.notes.map((note) => safeString(note)).filter(Boolean) : [],
+    degradedItems: items.filter((item) => !item.resolved),
+  };
+}
+
+/**
+ * 生成逐行配音的前置条件：至少一行**可合成**文本。
+ *
+ * 严格只读文本：空白行、或根本没有行（lines=[] 且 dialogue 为空）时返回
+ * false，否则按钮会变成死按钮，或静默产出空音频。
+ */
+export function canGenerateLinesVoice(shot) {
+  if (!shot || typeof shot !== 'object') return false;
+  return normalizeAudioLines(shot).some((line) => line.synthesizable);
+}
+
+// =====================================================================
+// T18 · 单镜原地更新（PUT /shots/{id}/production）配套纯函数
+// ---------------------------------------------------------------------
+// 为什么单独列一节：T18 前四轮失败的根因是「后端契约没闭环，前端绕路」。
+// 现在后端补上了单镜更新接口 + 读接口逐行字段 + 行内音色落库，前端只允许
+// 用**后端下发的口径**渲染，禁止再写死数字或自行推断音色归属。
+// =====================================================================
+
+/**
+ * 上限口径的兜底值：仅当后端响应**没有**下发 max_* 时使用。
+ *
+ * 为什么还要有兜底值而不是留 undefined：面板要做「已满则禁用添加」的前置
+ * 判断，若上限未知，按钮会变成永远可点的死按钮。兜底值必须与后端当前实现
+ * **逐字相等**，并由 `test_voice_ui_contract.py` 直接读本文件做契约比对——
+ * 曾经出现前端写 6、后端只收 3 的漂移，用户在第 4 个标签上永远保存失败。
+ */
+export const FALLBACK_MAX_AUDIO_LINES = 12;
+export const FALLBACK_MAX_SFX_TAGS = 3;
+
+/**
+ * 从 `/shots/{id}/voices` 响应里解析面板所需的上下文与上限。
+ *
+ * 返回 `{projectId, maxAudioLines, maxSfxTags}`：
+ *   * projectId 供父级漏传时自举（读角色档案 / 音效库 / 提交行编辑都要它）；
+ *   * 上限优先采信后端下发，缺失才走兜底常量，不静默改成 Infinity。
+ */
+export function resolveLineContext(payload, fallback = {}) {
+  const raw = payload && typeof payload === 'object' ? payload : {};
+  const fromRawProject = safeString(raw.project_id || raw.projectId);
+  const fromPropProject = safeString(fallback.projectId);
+  const positiveInt = (value, base) => {
+    const num = Number(value);
+    return Number.isFinite(num) && num > 0 ? Math.floor(num) : base;
+  };
+  return {
+    projectId: fromPropProject || fromRawProject,
+    maxAudioLines: positiveInt(raw.max_audio_lines ?? raw.maxAudioLines, FALLBACK_MAX_AUDIO_LINES),
+    maxSfxTags: positiveInt(raw.max_sfx_tags ?? raw.maxSfxTags, FALLBACK_MAX_SFX_TAGS),
+  };
+}
+
+/**
+ * 后端 `line_plan`（实时逐行音色计划）→ 面板逐行音色视图模型。
+ *
+ * 每项固定字段（UI 契约测试锁定）：`{sourceIndex, type, character, text, voice,
+ * voiceSource, fallbackReason, duration, measured}`。空/脏输入返回 `[]`，
+ * 面板据此显示「该镜暂无结构化音频行」，绝不伪造每行音色。
+ */
+export function normalizeLinePlan(payload) {
+  const raw = payload && typeof payload === 'object' ? payload : {};
+  const rows = Array.isArray(raw.line_plan) ? raw.line_plan : [];
+  return rows
+    .filter((row) => row && typeof row === 'object')
+    .map((row, index) => {
+      const sourceIndex = Number.isInteger(row.source_index) ? row.source_index : index + 1;
+      const duration = Number(row.duration);
+      return {
+        sourceIndex,
+        index: Number.isInteger(row.index) ? row.index : index + 1,
+        type: normalizeLineType(row.type) || 'narration',
+        character: safeString(row.character).trim() || null,
+        text: safeString(row.text),
+        voice: normalizeVoiceValue(row.voice),
+        voiceSource: safeString(row.voice_source || row.voiceSource) || 'unknown',
+        fallbackReason: safeString(row.fallback_reason || row.fallbackReason),
+        duration: Number.isFinite(duration) && duration >= 0 ? duration : null,
+        measured: Boolean(row.measured) && Number.isFinite(duration),
+      };
+    });
+}
+
+/**
+ * 任务里的逐行状态 → 面板进度视图模型（真实状态，不插值）。
+ *
+ * `perLineProgress` 恒为 false：逐行 TTS 没有可靠的行内进度回传，任何百分比
+ * 都是伪造。面板因此只显示「已完成 N/M 行」或「第 N 行待生成」。
+ */
+export function normalizeLineState(job) {
+  const raw = job && typeof job === 'object' ? job : {};
+  const state = raw.line_state && typeof raw.line_state === 'object' ? raw.line_state : {};
+  const plan = Array.isArray(raw.line_plan) ? raw.line_plan : [];
+  const total = Number.isFinite(Number(state.total)) ? Number(state.total) : plan.length;
+  const done = Number.isFinite(Number(state.done)) ? Number(state.done) : 0;
+  const status = safeString(state.status || raw.status);
+  const safeDone = Math.min(Math.max(done, 0), total);
+  // 失败 / 已取消是显式终态：绝不能渲染成「N 行待生成」（那会把异常分支
+  // 伪装成「还没开始」）。后端 line_state.failed / failed_lines 是权威来源，
+  // 老后端没有该字段时按 status 兜底判定。
+  const failed = typeof state.failed === 'boolean'
+    ? state.failed
+    : status === 'failed' || status === 'cancelled';
+  return {
+    total,
+    done: safeDone,
+    pending: failed ? 0 : Math.max(total - safeDone, 0),
+    status,
+    failed,
+    failedLines: failed
+      ? (Number.isFinite(Number(state.failed_lines)) ? Number(state.failed_lines) : Math.max(total - safeDone, 0))
+      : 0,
+    // 只有任务真正完成才认为「全部行已完成」，进行中一律如实标 false
+    allDone: total > 0 && status === 'completed',
+    perLineProgress: false,
+  };
+}
+
+/**
+ * 行编辑 → PUT /shots/{id}/production 的请求体（最小字段集）。
+ *
+ * 只发本次真正改动过的部分：`lines` 为 `null` 时**不写该键**（后端据此
+ * 保留原有音频行），`[]` 才表示显式清空。这样「只改音效标签」绝不会把
+ * 台词清空——这是 T18 前几轮最容易犯的数据污染。
+ */
+export function buildShotLinesPayload(lines, sfx, dialogue = null) {
+  const payload = {};
+  if (lines !== null && lines !== undefined) {
+    payload.lines = (Array.isArray(lines) ? lines : [])
+      .map((line) => {
+        const row = line && typeof line === 'object' ? line : {};
+        const type = normalizeLineType(row.type) || 'narration';
+        const character = safeString(row.character).trim();
+        const text = safeString(row.text).trim();
+        const voice = normalizeVoiceValue(row.voice);
+        if (!text) return null;
+        if (type === 'dialogue' && !character) return null; // 缺说话人的对白不提交
+        const out = { type, character: type === 'dialogue' ? character : character || null, text };
+        if (voice) out.voice = voice;
+        return out;
+      })
+      .filter(Boolean);
+  }
+  if (sfx !== null && sfx !== undefined) {
+    payload.sfx = (Array.isArray(sfx) ? sfx : []).map((tag) => safeString(tag)).filter(Boolean);
+  }
+  if (dialogue !== null && dialogue !== undefined) payload.dialogue = safeString(dialogue);
+  return payload;
+}

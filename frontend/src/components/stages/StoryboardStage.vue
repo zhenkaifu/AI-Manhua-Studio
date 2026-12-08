@@ -436,8 +436,16 @@ function openVoiceDrawer(shotPayload) {
     shot_id: target,
     shot_index: Number(shot?.shot_index) || 0,
     dialogue: shot?.dialogue || '',
+    // T18：把已加载的镜头对象一起带进抽屉。面板虽然有自举兜底（读接口下发
+    // project_id / lines / sfx_tags），但父级已有的数据能立刻渲染，避免打开
+    // 抽屉的一瞬间闪一个「只读」空态。
+    shot: shot || null,
   };
 }
+
+/** 抽屉打开时的完整上下文：项目 / 剧集 / 镜头对象 / 整集分镜（全部真实数据）。 */
+const drawerShot = computed(() => voiceDrawerShot.value?.shot || null);
+const drawerEpisode = computed(() => episode.value || null);
 
 function closeVoiceDrawer() {
   voiceDrawerShot.value = null;
@@ -805,10 +813,20 @@ defineExpose({ save });
           <button class="icon-btn" title="关闭" @click="closeVoiceDrawer">×</button>
         </header>
         <div class="voice-drawer-body">
+          <!--
+            T18：此前这里一个上下文都没传（无 projectId / shot / episode），
+            面板在真实调用点全盘退化成只读并大面积误报「缺少项目信息」。
+            现在父级把真实上下文全部下发；面板另有读接口自举兜底。
+          -->
           <ShotVoicePanel
             :shot-id="voiceDrawerShot.shot_id"
             :shot-index="voiceDrawerShot.shot_index"
             :dialogue="voiceDrawerShot.dialogue"
+            :project-id="props.projectId || ''"
+            :episode-id="episode?.id || props.episodeId || ''"
+            :shot="drawerShot"
+            :episode="drawerEpisode"
+            :episode-shots="shots"
             :show-episode-batch-button="false"
             :show-back-to-shot-button="true"
             @error="emit('error', $event)"

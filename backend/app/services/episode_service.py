@@ -23,6 +23,10 @@ SCRIPT_JSON_SUBDIR = "scripts"
 _SFX_TAG_RE = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
 #: 每镜音效标签上限（Prompt 约定 0~3 个，落库时同样不收更多）。
 MAX_SFX_TAGS = 3
+#: 每镜音频行上限。超过即 422 **显式拒绝**（绝不静默截断台词），
+#: 并把该数字下发给前端（`GET /shots/{id}/voices` 的 ``max_audio_lines``），
+#: 避免前端再写死一份数字后与后端漂移（历史上音效上限就漂移成 6 vs 3）。
+MAX_AUDIO_LINES = 12
 
 
 def normalize_audio_lines(
@@ -40,6 +44,10 @@ def normalize_audio_lines(
     * ``text`` 必须是字符串且去空白后非空；非字符串或空串一律拒绝。
     * ``dialogue`` 必须带 ``character``（说话人名），缺失即拒绝；``narration``
       的 ``character`` 保留可选（空串归一化为 ``None`` 表示纯旁白）。
+    * 行内 ``voice``（该行单独指定的音色）**必须原样保留**：它是作者在面板里
+      做的逐行决定，被丢弃就等于「保存后面板选的行音色立刻回滚」。空串 /
+      非字符串视为「没指定」，不写该键，字段形状与旧数据保持一致。
+    * 行数超过 :data:`MAX_AUDIO_LINES` 显式 422，文案里带上限数字。
 
     全部错误都以中文 ``HTTPException(422)`` 抛出，方便 API 直接透传。
     """
@@ -56,6 +64,15 @@ def normalize_audio_lines(
 
     if not isinstance(raw_lines, (list, tuple)):
         raise HTTPException(status_code=422, detail="音频行 lines 必须是数组")
+
+    if len(raw_lines) > MAX_AUDIO_LINES:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"单个镜头最多 {MAX_AUDIO_LINES} 条音频行，"
+                f"当前给了 {len(raw_lines)} 条"
+            ),
+        )
 
     normalized: list[dict] = []
     for index, item in enumerate(raw_lines, start=1):
@@ -101,9 +118,12 @@ def normalize_audio_lines(
                 status_code=422,
                 detail=f"第 {index} 条对白（dialogue）缺少 character 说话人",
             )
-        normalized.append(
-            {"type": line_type, "character": character, "text": text_value}
-        )
+        row = {"type": line_type, "character": character, "text": text_value}
+        # 行内音色原样保留（见 docstring）；非字符串或空白视为未指定。
+        line_voice = item.get("voice")
+        if isinstance(line_voice, str) and line_voice.strip():
+            row["voice"] = line_voice.strip()
+        normalized.append(row)
     return normalized
 
 

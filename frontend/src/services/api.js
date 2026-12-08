@@ -208,6 +208,37 @@ export const api = {
   // 供角色档案改过音色后即时刷新提示，不创建任务、不改任何记录。
   voiceResolution: (sid) => req(`/shots/${sid}/voice-resolution`),
 
+  // T18 · 分镜配音面板：逐行音频行与音效
+  // ---------------------------------------------------------------------
+  // /shots/{id}/sfx-resolution → 该镜 sfx_tags 在项目音效库里的命中结果：
+  //   {shot_id, shot_index, tags[], items[{tag,status,asset_id,file_path,
+  //    mime_type,file_size,message}], resolved_count, missing_count,
+  //    file_missing_count, not_audio_count, unresolved_count, ok, notes, cache_key}
+  // 只读解析，不改任何记录；空音效库时全部显式 missing，不报错。
+  getShotSfxResolution: (sid, projectId = "") => {
+    const qs = projectId ? `?project_id=${encodeURIComponent(projectId)}` : "";
+    return req(`/shots/${sid}/sfx-resolution${qs}`);
+  },
+  // 项目音效库（asset_type="sfx" 的音频素材，含服务端解析出的 tags[]），
+  // 供面板「从音效库添加标签」弹层与逐个试听。
+  listSfxAssets: (pid) => req(`/projects/${pid}/sfx-assets`),
+  // 提交逐行音频行与音效标签 —— **单镜原地更新**。
+  //
+  // T18 根因修复：后端 PUT /shots/{id}/production 的白名单此前不含 lines / sfx，
+  // 前端只能绕道 POST /projects/{pid}/episodes/import 落库；那个接口每次都新建
+  // 一整集（新 Episode + 全新 Shot id），旧 shotId 重拉立即回滚，库内还会堆积
+  // 垃圾剧集。现在后端白名单补齐，这里改为原地更新同一个镜头：
+  //   * 不新增任何 Episode / Shot 记录，shot id 不变；
+  //   * 只提交本次真正改动的字段（lines / sfx / dialogue 任一可为 undefined），
+  //     后端把 null/缺省视为「不改该字段」，绝不会因只改音效而清空台词。
+  updateShotAudioLines: (shotId, payload = {}) => {
+    const body = {};
+    if (payload.lines !== undefined) body.lines = Array.isArray(payload.lines) ? payload.lines : [];
+    if (payload.sfx !== undefined) body.sfx = Array.isArray(payload.sfx) ? payload.sfx : [];
+    if (payload.dialogue !== undefined) body.dialogue = String(payload.dialogue ?? "");
+    return json("PUT", `/shots/${shotId}/production`, body);
+  },
+
   // 整集配音总览（配音工作台的数据源）：
   //   {episode_id,title,default_voice,shots[],selected_total_duration,
   //    voiced_count,needs_sync_count,suggested_total_duration,

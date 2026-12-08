@@ -3,6 +3,7 @@ import json
 
 from app.providers.comfyui_provider import ComfyUIProvider
 from app.services import image_generation_service
+from app.services.enums import VOICE_TARGET_TYPE
 
 _queue: asyncio.Queue[str] | None = None
 _task: asyncio.Task | None = None
@@ -16,7 +17,8 @@ _autopilot_tasks: dict[str, asyncio.Task] = {}
 
 #: 配音任务不经过 ComfyUI：Provider 由 services 层按 ``TTS_PROVIDER`` 现取，
 #: 因此队列空闲时也不能因为「有配音任务」而去拉起 / 关闭 ComfyUI 进程。
-_VOICE_TARGET_TYPE = "voice"
+#: 取值来自唯一来源 ``app.services.enums``，与 services 层不可能漂移。
+_VOICE_TARGET_TYPE = VOICE_TARGET_TYPE
 
 #: 整集导出任务只调用本地 ffmpeg，同样与 ComfyUI 无关。
 _EXPORT_TARGET_TYPE = "export"

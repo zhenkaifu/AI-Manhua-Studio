@@ -23,6 +23,9 @@ from app.database.models import (
 )
 from app.services import asset_service, entity_linker, prompt_builder
 from app.services.episode_service import get_shot
+#: 配音任务标记的**唯一来源**（零依赖模块，不会形成 import 循环）。
+#: 配音侧 ``TARGET_TYPE`` 与 worker 的本地常量都指向它，改值只需改一处。
+from app.services.enums import VOICE_TARGET_TYPE
 
 DEFAULT_WIDTH = 512
 DEFAULT_HEIGHT = 288  # 24 GB 统一内存默认使用轻量 16:9 分镜
@@ -277,7 +280,17 @@ def _job_out(j: GenerationJob, db: Session | None = None) -> dict:
         else:
             target = db.get(Shot, j.shot_id)
             target_name = f"镜头 {target.shot_index}" if target else "分镜"
-    return {
+    # T18：配音任务把逐行计划冻结在 ``reference_override`` 里，任务查询接口
+    # 必须把它和逐行状态一起回给前端——否则面板上的「每行音色 / 降级原因 /
+    # 逐行生成进度」只能由前端凭猜测拼凑（此前完全拿不到）。
+    line_plan = None
+    line_state = None
+    if j.target_type == VOICE_TARGET_TYPE:
+        from app.services import voice_generation_service as _voice
+
+        line_plan = _voice.frozen_line_plan(j)
+        line_state = _voice._line_state(line_plan, j.status)
+    out = {
         "id": j.id,
         "project_id": j.project_id,
         "episode_id": j.episode_id,
@@ -309,6 +322,11 @@ def _job_out(j: GenerationJob, db: Session | None = None) -> dict:
         "created_at": j.created_at,
         "completed_at": j.completed_at,
     }
+    if j.target_type == VOICE_TARGET_TYPE:
+        # 只对配音任务追加：既有字段一个不改，图片/视频任务的返回结构零变化。
+        out["line_plan"] = line_plan
+        out["line_state"] = line_state
+    return out
 
 
 def get_job(db: Session, job_id: str) -> GenerationJob:

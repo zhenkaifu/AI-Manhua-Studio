@@ -22,6 +22,19 @@
  */
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { api } from '../services/api';
+// T18：逐行台词/旁白视图模型与音效解析归一化的唯一口径来源（纯函数，见契约测试）。
+import {
+  buildShotLinesPayload,
+  canGenerateLinesVoice,
+  derivedDialogue,
+  lineTypeBadge,
+  normalizeAudioLines,
+  normalizeLinePlan,
+  normalizeLineState,
+  normalizeSfxResolution,
+  resolveLineContext,
+  voiceLabel,
+} from '@/components/stages/storyboardWorkspace.js';
 
 const props = defineProps({
   shotId: { type: String, default: '' },
@@ -39,12 +52,35 @@ const props = defineProps({
    * 由父级切回步骤 1 并选中该镜头补写对白 / 改画面。
    */
   showBackToShotButton: { type: Boolean, default: false },
+  /**
+   * T18：逐行台词 / 音效标签编辑所需的上下文。全部给默认值——旧调用方不传时
+   * 面板退化为「只读展示 + 显式提示」，绝不静默假装保存成功、也不渲染死按钮。
+   */
+  projectId: { type: String, default: '' },
+  /** 父级已加载的镜头对象（含 lines / sfx_tags / characters），有它才能保存行编辑。 */
+  shot: { type: Object, default: null },
+  /** 父级已加载的剧集对象，落库时回填集号/标题/摘要。 */
+  episode: { type: Object, default: null },
+  /** 剧集内全部镜头（落库需整集分镜；未编辑的镜头原样回传，不会被改坏）。 */
+  episodeShots: { type: Array, default: () => [] },
+  /**
+   * T18：父级漏传 projectId 时的自举入口。
+   *
+   * 真实调用点（StoryboardStage 的抽屉）此前一个上下文都没传，面板因此在
+   * 运行期全盘退化成只读并大面积误报「缺少项目信息」。单镜更新接口落地后，
+   * 面板只需 projectId 就能自举真实镜头数据（读接口现已返回 project_id /
+   * lines / sfx_tags / line_plan），不再依赖父级把整集分镜一起塞进来。
+   */
+  episodeId: { type: String, default: '' },
 });
 const emit = defineEmits([
   'error',
   'refresh',
   // T12：跳回步骤 1 编辑该镜分镜（父级未监听时为无害 no-op）
   'edit-shot',
+  // T18：说话人缺角色档案 / 音效未命中时的显式引导（父级未监听时仅提示不跳转）
+  'go-characters',
+  'go-sfx-upload',
 ]);
 
 const config = ref(null);
@@ -277,6 +313,9 @@ async function loadShot(silent = false) {
     const fresh = await api.shotVoices(shotId);
     if (unmounted || shotId !== props.shotId || seq !== shotRequestSeq) return false;
     shotData.value = fresh;
+    // T18 自举上下文与上限：只覆盖 projectId（父级显式传值时优先），其余上限
+    // 一律采信后端下发值，缺省才用兜底常量——绝不在这里另立一套数字。
+    lineContext.value = resolveLineContext(fresh, { projectId: props.projectId });
     if (!draft.value.voice) {
       draft.value.voice = shotData.value.default_voice || '';
     }
@@ -290,6 +329,453 @@ async function loadShot(silent = false) {
     if (shotId === props.shotId && seq === shotRequestSeq) loading.value = false;
   }
 }
+
+// =====================================================================
+// T18 · 逐行台词/旁白编辑、分角色音色与音效选择试听
+// ---------------------------------------------------------------------
+// 口径纪律：所有行/音效字段都经 storyboardWorkspace 的纯函数归一，组件内
+// 不另写一套映射（旁白渲染成对白、缺失音效渲染成绿灯都属于静默错）。
+// =====================================================================
+// 上限口径**只从后端下发**（resolveLineContext），前端不再写死数字：
+// 曾经这里写 MAX_SFX_TAGS = 6 而后端只收 3，第 4 个标签永远保存失败。
+const lineContext = ref({
+  projectId: '',
+  maxAudioLines: resolveLineContext(null).maxAudioLines,
+  maxSfxTags: resolveLineContext(null).maxSfxTags,
+});
+
+const shotCharacters = ref([]);
+const charactersLoaded = ref(false);
+const charactersError = ref('');
+const sfxResolution = ref(normalizeSfxResolution(null));
+const sfxLoading = ref(false);
+const sfxError = ref('');
+const sfxPickerOpen = ref(false);
+const sfxAssets = ref([]);
+const sfxAssetsLoading = ref(false);
+const sfxAssetsError = ref('');
+const linesBusy = ref('');
+const linesNotice = ref('');
+const lineDraft = ref({});
+const lineDraftDirty = ref(false);
+const playingSfxTag = ref('');
+const sfxAudioError = ref('');
+const linePreviewingId = ref('');
+const linePreviewUrl = ref('');
+
+/**
+ * 实际可用的项目 id：父级传了就用父级的，否则用后端读接口自举回来的。
+ *
+ * 这是 T18「调用方漏传上下文导致全盘只读」的根因修复：面板不再依赖父级
+ * 是否记得传参，缺参时自己从 /shots/{id}/voices 拿到 project_id。
+ */
+const effectiveProjectId = computed(
+  () => String(props.projectId || lineContext.value.projectId || '')
+);
+
+/** 逐行音色计划（后端实时推导；未生成配音时也有值）。 */
+const linePlan = computed(() => normalizeLinePlan(shotData.value));
+
+/** 最近一次（含进行中）任务的逐行进度：真实状态，不伪造百分比。 */
+const lineState = computed(() =>
+  normalizeLineState(shotData.value?.active_job || shotData.value?.last_job || null)
+);
+
+/** 行编辑只需项目 id + 镜头 id；单镜原地更新不再需要整集分镜。 */
+const canEditLines = computed(() => Boolean(effectiveProjectId.value) && Boolean(props.shotId));
+
+/** 行数/音效已到上限时按钮必须禁用（禁止死按钮点了才报错）。 */
+const canAddSfxTag = computed(
+  () => canEditLines.value && !linesBusy.value && sfxTags.value.length < lineContext.value.maxSfxTags
+);
+
+const shotForLines = computed(() => {
+  if (props.shot && typeof props.shot === 'object') return props.shot;
+  // 用后端读接口自举的真实镜头（含 lines / sfx_tags / dialogue）做展示与保存。
+  const fresh = shotData.value;
+  if (fresh && typeof fresh === 'object' && props.shotId) {
+    return {
+      id: props.shotId,
+      shot_index: fresh.shot_index ?? props.shotIndex,
+      dialogue: fresh.dialogue ?? props.dialogue,
+      lines: Array.isArray(fresh.lines) ? fresh.lines : [],
+      sfx_tags: Array.isArray(fresh.sfx_tags) ? fresh.sfx_tags : [],
+    };
+  }
+  return { id: props.shotId, shot_index: props.shotIndex, dialogue: props.dialogue, lines: [] };
+});
+
+const characterNameList = computed(() =>
+  shotCharacters.value.map((c) => String(c?.name ?? '').trim()).filter(Boolean)
+);
+const characterNameSet = computed(() => new Set(characterNameList.value));
+
+const voiceSelectOptions = computed(() =>
+  (Array.isArray(voices.value) ? voices.value : [])
+    .map((v) => ({ id: String(v?.id ?? v?.name ?? ''), name: String(v?.name ?? v?.id ?? '') }))
+    .filter((v) => v.id)
+);
+
+const baseLines = computed(() =>
+  normalizeAudioLines(shotForLines.value, { characters: characterNameList.value })
+);
+
+/** 已编辑行按行 id 覆盖；未编辑行直接用服务器值，轮询刷新不会冲掉输入。 */
+const shotLines = computed(() =>
+  baseLines.value.map((line) => {
+    const edit = lineDraft.value[line.id];
+    const merged = edit ? { ...line, ...edit } : line;
+    const character = String(merged.character ?? '').trim();
+    const missing =
+      merged.type === 'dialogue' &&
+      (!canEditLines.value || charactersLoaded.value) &&
+      (!character || !characterNameSet.value.has(character));
+    return {
+      ...merged,
+      character,
+      badge: lineTypeBadge(merged),
+      characterMissing: Boolean(missing),
+      voiceText: voiceLabel(merged.voice),
+      synthesizable: Boolean(String(merged.text ?? '').trim()),
+    };
+  })
+);
+
+/** 逐行音色计划按 source_index 索引，便于在行卡片里显示「实际会用哪个声音」。 */
+const linePlanBySource = computed(() => {
+  const map = new Map();
+  for (const row of linePlan.value) map.set(row.sourceIndex, row);
+  return map;
+});
+
+const linesForSave = computed(() => buildShotLinesPayload(shotLines.value.map((line) => ({
+  type: line.type,
+  character: line.character || null,
+  text: String(line.text ?? '').trim(),
+  voice: String(line.voice || ''),
+})), null).lines);
+
+const canGenerateLines = computed(() => {
+  if (!props.shotId) return false;
+  return canGenerateLinesVoice({
+    ...shotForLines.value,
+    lines: shotLines.value.map((l) => ({ type: l.type, character: l.character, text: l.text })),
+  });
+});
+
+const sfxItems = computed(() => sfxResolution.value.items);
+const sfxTags = computed(() => sfxResolution.value.tags);
+const sfxProblemCount = computed(
+  () =>
+    sfxResolution.value.missingCount +
+    sfxResolution.value.fileMissingCount +
+    sfxResolution.value.notAudioCount +
+    sfxResolution.value.unresolvedCount
+);
+const sfxAssetTags = computed(() => {
+  const tags = [];
+  for (const asset of sfxAssets.value) {
+    for (const tag of Array.isArray(asset?.tags) ? asset.tags : []) {
+      const value = String(tag || '').trim();
+      if (value && !tags.includes(value)) tags.push(value);
+    }
+  }
+  return tags;
+});
+
+/** 空状态（无台词无旁白无音效）不是错误，而是真实的「纯画面镜头」。 */
+const isSilentLinesShot = computed(() => !shotLines.value.length && !sfxTags.value.length);
+
+/** 面板级错误统一走既有 error 展示位，并同步上抛父级，避免静默失败。 */
+function setPanelError(message) {
+  error.value = String(message || '操作失败');
+  emit('error', error.value);
+}
+
+async function loadShotCharacters() {
+  const projectId = effectiveProjectId.value;
+  if (!projectId) {
+    charactersLoaded.value = true;
+    return;
+  }
+  try {
+    const list = await api.listCharacters(projectId);
+    shotCharacters.value = Array.isArray(list) ? list : [];
+    charactersError.value = '';
+  } catch (e) {
+    charactersError.value = e.message || '角色档案加载失败';
+    shotCharacters.value = [];
+  } finally {
+    charactersLoaded.value = true;
+  }
+}
+
+async function loadSfxResolution() {
+  if (!props.shotId) return;
+  sfxLoading.value = true;
+  try {
+    const payload = await api.getShotSfxResolution(props.shotId, effectiveProjectId.value);
+    sfxResolution.value = normalizeSfxResolution(payload);
+    sfxError.value = '';
+  } catch (e) {
+    sfxResolution.value = normalizeSfxResolution(null);
+    sfxError.value = e.message || '音效解析失败';
+  } finally {
+    sfxLoading.value = false;
+  }
+}
+
+async function loadSfxAssets() {
+  const projectId = effectiveProjectId.value;
+  if (!projectId) {
+    sfxAssetsError.value = '缺少项目信息，无法读取音效库';
+    return;
+  }
+  if (sfxAssetsLoading.value) return;
+  sfxAssetsLoading.value = true;
+  try {
+    const list = await api.listSfxAssets(projectId);
+    sfxAssets.value = Array.isArray(list) ? list : [];
+    sfxAssetsError.value = '';
+  } catch (e) {
+    sfxAssetsError.value = e.message || '音效库加载失败';
+  } finally {
+    sfxAssetsLoading.value = false;
+  }
+}
+
+function toggleSfxPicker() {
+  if (!canAddSfxTag.value) {
+    if (sfxTags.value.length >= lineContext.value.maxSfxTags) {
+      setPanelError(`音效标签最多 ${lineContext.value.maxSfxTags} 个，请先移除不用的标签。`);
+    }
+    return;
+  }
+  sfxPickerOpen.value = !sfxPickerOpen.value;
+  if (sfxPickerOpen.value) loadSfxAssets();
+}
+
+function resetLineEdits() {
+  lineDraft.value = {};
+  lineDraftDirty.value = false;
+}
+
+function patchLine(lineId, patch) {
+  lineDraft.value = { ...lineDraft.value, [lineId]: { ...(lineDraft.value[lineId] || {}), ...patch } };
+  lineDraftDirty.value = true;
+}
+
+function onLineText(lineId, value) {
+  patchLine(lineId, { text: value });
+}
+
+/**
+ * 说话人中转：保留原有行类型语义。
+ *
+ * T18 回归修复：旧实现「清空说话人 → 强制 narration」会把内心独白降级成纯旁白，
+ * 于是旁白音色顶掉角色音色，而作者只是想改个名字。现在只在**原本是对白**时
+ * 随说话人有无切换对白/旁白；内心独白（narration + character）改说话人后仍是
+ * 内心独白，除非作者自己把类型下拉改成旁白。
+ */
+function onLineSpeaker(lineId, value) {
+  const raw = String(value ?? '').trim();
+  const current = shotLines.value.find((line) => line.id === lineId);
+  const currentType = current?.type === 'narration' ? 'narration' : 'dialogue';
+  let nextType = currentType;
+  if (currentType === 'dialogue') {
+    // 对白清空说话人 = 作者想改成纯旁白（与后端 normalize_audio_lines 一致）
+    nextType = raw ? 'dialogue' : 'narration';
+  }
+  patchLine(lineId, { character: raw || null, type: nextType });
+}
+
+function onLineType(lineId, value) {
+  patchLine(lineId, { type: value === 'narration' ? 'narration' : 'dialogue' });
+}
+
+function onLineVoice(lineId, value) {
+  patchLine(lineId, { voice: String(value || '') });
+}
+
+/**
+ * 提交行编辑：单镜原地更新（PUT /shots/{id}/production）。
+ *
+ * 只提交本次真正改动的字段——`lines === null` 时不写 lines，`sfx === null`
+ * 时不写 sfx。这样「只改音效」不会清空台词，「只改台词」不会丢掉音效标签。
+ * shot id 全程不变，因此不存在旧实现「导入新建整集 → 旧 id 回滚」的问题。
+ */
+async function submitAudioLines({ lines = null, sfx = null, dialogue = null } = {}) {
+  const payload = buildShotLinesPayload(lines, sfx, dialogue);
+  if (!Object.keys(payload).length) {
+    throw new Error('没有需要保存的改动');
+  }
+  return api.updateShotAudioLines(props.shotId, payload);
+}
+
+async function saveLines() {
+  if (!canEditLines.value) {
+    return setPanelError('缺少项目或镜头信息，无法保存台词（请先选择项目）');
+  }
+  if (!lineDraftDirty.value || linesBusy.value) return;
+  if (activeJob.value) return setPanelError('该镜正在生成配音，请等待任务完成后再保存台词。');
+  if (linesForSave.value.length > lineContext.value.maxAudioLines) {
+    return setPanelError(`单镜最多 ${lineContext.value.maxAudioLines} 行台词，请合并或删除多余行。`);
+  }
+  const blank = linesForSave.value.find((l) => l.type === 'dialogue' && !String(l.character || '').trim());
+  if (blank) {
+    return setPanelError(`对白行「${blank.text.slice(0, 12)}」还没有说话人，请选择角色或改为旁白`);
+  }
+  if (!linesForSave.value.length) {
+    return setPanelError('台词行全部为空，无法保存。请保留至少一行文本，或把该行改为旁白。');
+  }
+  linesBusy.value = 'save';
+  linesNotice.value = '';
+  const dialogue = derivedDialogue(linesForSave.value) || null;
+  try {
+    await submitAudioLines({ lines: linesForSave.value, dialogue });
+    resetLineEdits();
+    linesNotice.value = '台词已保存（原地更新本镜头，分镜 id 不变）。若该镜已有配音，请重新生成以按新行冻结。';
+    await Promise.all([loadShot(true), loadSfxResolution(), loadTiming()]);
+    emit('refresh');
+  } catch (e) {
+    setPanelError(e.message || '台词保存失败');
+  } finally {
+    linesBusy.value = '';
+  }
+}
+
+async function persistSfxTags(nextTags) {
+  if (!canEditLines.value) {
+    return setPanelError('缺少项目或镜头信息，无法修改音效标签');
+  }
+  if (linesBusy.value) return;
+  if (nextTags.length > lineContext.value.maxSfxTags) {
+    return setPanelError(`音效标签最多 ${lineContext.value.maxSfxTags} 个，请先移除不用的标签。`);
+  }
+  linesBusy.value = 'sfx';
+  linesNotice.value = '';
+  try {
+    // 只提交 sfx：绝不携带 lines，避免把未保存的行草稿或空数组写回去清空台词。
+    await submitAudioLines({ sfx: nextTags });
+    linesNotice.value = '音效标签已保存，并按新标签重新解析命中情况。';
+    await Promise.all([loadSfxResolution(), loadShot(true)]);
+    emit('refresh');
+  } catch (e) {
+    setPanelError(e.message || '音效标签保存失败');
+  } finally {
+    linesBusy.value = '';
+  }
+}
+
+async function addSfxTag(tag) {
+  const value = String(tag || '').trim();
+  if (!value || !canEditLines.value || linesBusy.value) return;
+  if (sfxTags.value.includes(value)) return;
+  if (sfxTags.value.length >= lineContext.value.maxSfxTags) {
+    return setPanelError(`音效标签最多 ${lineContext.value.maxSfxTags} 个，请先移除不用的标签。`);
+  }
+  await persistSfxTags([...sfxTags.value, value]);
+  if (!sfxError.value) sfxPickerOpen.value = false;
+}
+
+async function removeSfxTag(tag) {
+  const value = String(tag || '').trim();
+  if (!value || !canEditLines.value || linesBusy.value) return;
+  await persistSfxTags(sfxTags.value.filter((item) => item !== value));
+}
+
+function sfxAudioUrl(assetId) {
+  return assetId ? api.assetFileUrl(assetId) : '';
+}
+
+function toggleSfxPlay(item) {
+  if (!item?.resolved || !item?.assetId) return;
+  sfxAudioError.value = '';
+  playingSfxTag.value = playingSfxTag.value === item.tag ? '' : item.tag;
+}
+
+function onSfxAudioError(item) {
+  // 播放失败同步复位播放态与提示：绝不留一个点了没反应的试听按钮。
+  playingSfxTag.value = '';
+  sfxAudioError.value = `音效「${item?.tag || '未知标签'}」无法播放，文件可能已丢失，请重新上传。`;
+}
+
+function releaseLinePreview() {
+  if (linePreviewUrl.value) URL.revokeObjectURL(linePreviewUrl.value);
+  linePreviewUrl.value = '';
+  linePreviewingId.value = '';
+}
+
+async function previewLineVoice(line) {
+  if (!line?.voice || !String(line.text || '').trim() || linePreviewingId.value) return;
+  // T18 并发修复：请求期间可能已切镜头/再点别的行，回来时必须校验仍是当前镜头，
+  // 否则会把上一镜的试听音频塞进当前面板（旧实现无任何守卫）。
+  const shotId = props.shotId;
+  linePreviewingId.value = line.id;
+  try {
+    const result = await api.previewVoice(shotId, {
+      voice: line.voice,
+      text: String(line.text).trim(),
+    });
+    if (unmounted || shotId !== props.shotId) {
+      // 面板已切走：显式释放这份已无人消费的音频
+      if (result?.url) URL.revokeObjectURL(result.url);
+      return;
+    }
+    releaseLinePreview();
+    linePreviewingId.value = line.id;
+    linePreviewUrl.value = result.url;
+  } catch (e) {
+    if (!unmounted && shotId === props.shotId) setPanelError(e.message || '音色试听失败');
+    releaseLinePreview();
+  } finally {
+    if (shotId === props.shotId) linePreviewingId.value = '';
+  }
+}
+
+function goCharacters() {
+  emit('go-characters', { projectId: props.projectId });
+  if (!props.projectId) setPanelError('请先在步骤 2 上方的项目下拉里选择项目，再补角色档案。');
+}
+
+function goSfxUpload() {
+  emit('go-sfx-upload', { projectId: props.projectId, tags: sfxTags.value });
+  if (!props.projectId) setPanelError('请先选择项目，再上传音效。');
+}
+
+watch(
+  () => [props.shotId, props.projectId],
+  () => {
+    resetLineEdits();
+    releaseLinePreview();
+    playingSfxTag.value = '';
+    sfxPickerOpen.value = false;
+    sfxResolution.value = normalizeSfxResolution(null);
+    // 父级没给 projectId 时清掉上一镜自举的上下文，避免拿旧项目去查角色/音效库。
+    lineContext.value = { ...lineContext.value, projectId: props.projectId || '' };
+    charactersLoaded.value = false;
+    loadShotCharacters();
+    loadSfxResolution();
+  },
+  { immediate: true }
+);
+
+// 自举：读接口回来后才拿到 project_id，此时补拉角色档案与音效解析。
+watch(
+  () => lineContext.value.projectId,
+  (projectId) => {
+    if (!projectId) return;
+    charactersLoaded.value = false;
+    loadShotCharacters();
+    loadSfxResolution();
+  }
+);
+
+// 父级重新下发镜头（如保存后）时丢弃草稿，让视图回到服务器真实值。
+watch(
+  () => props.shot,
+  () => resetLineEdits()
+);
 
 /** 读取后端实测的「配音时长 ↔ 镜头时长」对齐情况（不估算、不缓存假值）。 */
 async function loadTiming() {
@@ -635,6 +1121,9 @@ onBeforeUnmount(() => {
     timer = null;
   }
   releasePreview();
+  // T18 泄漏修复：逐行试听的 Blob URL 此前只在成功回调里释放，
+  // 面板卸载后整段音频仍被浏览器引用（切镜头多次即堆积）。
+  releaseLinePreview();
 });
 </script>
 
@@ -662,7 +1151,24 @@ onBeforeUnmount(() => {
         >
           整集配音
         </button>
-        <button class="btn primary" :disabled="busy || !hasDialogue || !!activeJob" @click="generate()">
+        <!--
+          T18：前置条件改用逐行口径 canGenerateLinesVoice（旁白行也算可合成，
+          旧镜头仅 dialogue 时也会回落派生），不再只看 dialogue 展示字段。
+        -->
+        <button
+          class="btn primary"
+          :disabled="busy || !canGenerateLines || !!activeJob || lineDraftDirty"
+          :title="
+            !canGenerateLines
+              ? '该镜没有可配音的台词或旁白'
+              : activeJob
+                ? '该镜已有配音任务进行中'
+                : lineDraftDirty
+                  ? '有未保存的台词修改，请先保存台词'
+                  : '按冻结的台词行生成配音'
+          "
+          @click="generate()"
+        >
           {{ versions.length ? '生成新版本' : '生成配音' }}
         </button>
         <!-- 无前置条件：无台词镜头也需要它回到步骤 1 补对白，因此不是死按钮 -->
@@ -849,6 +1355,255 @@ onBeforeUnmount(() => {
       </span>
     </div>
 
+    <!-- ================= 逐行台词与旁白（T18） ================= -->
+    <div class="voice-lines">
+      <div class="vl-head">
+        <strong>逐行台词 / 旁白</strong>
+        <span v-if="!linesNotice" class="vl-hint">
+          {{ shotLines.length }} 行 · {{ shotLines.filter((l) => l.synthesizable).length }} 行可合成
+        </span>
+      </div>
+
+      <p v-if="linesNotice" class="voice-notice">{{ linesNotice }}</p>
+
+      <!--
+        逐行生成进度（真实状态，不伪造百分比）：lineState 只认后端返回的行计划
+        与任务状态；进行中时明确说明「无逐行进度」，绝不用插值哄人。
+      -->
+      <p v-if="lineState.total" class="vl-hint">
+        逐行配音：{{ lineState.done }}/{{ lineState.total }} 行
+        <template v-if="lineState.allDone"> · 最近一次逐行合成都已完成</template>
+        <template v-else-if="lineState.failed">
+          · {{ lineState.status === 'cancelled' ? '已取消' : '合成失败' }}，{{ lineState.failedLines }} 行未出音频（失败原因见上方任务状态）
+        </template>
+        <template v-else-if="lineState.status === 'running' || lineState.status === 'pending'">
+          · 进行中（逐行合成没有可靠的行内进度，完成后才会计数）
+        </template>
+        <template v-else-if="lineState.pending"> · {{ lineState.pending }} 行待生成</template>
+      </p>
+      <p v-if="linePlan.some((row) => row.fallbackReason)" class="voice-warn">
+        逐行音色显式降级：
+        <span v-for="row in linePlan.filter((item) => item.fallbackReason)" :key="`fb-${row.sourceIndex}`" class="vs-degraded">
+          第 {{ row.sourceIndex }} 行 · {{ row.fallbackReason }}
+        </span>
+      </p>
+      <p v-if="!canEditLines" class="vl-hint">
+        当前为只读展示：缺少项目信息，行编辑不会保存。请先在上方选择项目，或从「步骤 2 · 角色配音」进入本面板。
+      </p>
+      <p v-if="lineDraftDirty" class="voice-warn">
+        有未保存的台词修改。保存后才能按新台词生成配音（避免生成用旧行）。
+        <button class="btn secondary small" :disabled="!canEditLines || !!linesBusy" @click="saveLines">
+          {{ linesBusy === 'save' ? '保存中…' : '保存台词' }}
+        </button>
+        <button class="btn ghost small" :disabled="!!linesBusy" @click="resetLineEdits">放弃修改</button>
+      </p>
+
+      <p v-if="charactersError" class="vl-hint">
+        {{ charactersError }}（说话人下拉仅有镜头角色，降级判定已暂停）
+      </p>
+
+      <div v-for="line in shotLines" :key="line.id" class="vl-line">
+        <div class="vl-line-head">
+          <span class="vl-badge" :class="`t-${line.type}`">{{ line.badge }}</span>
+          <select
+            class="vl-select"
+            :value="line.character || ''"
+            aria-label="说话人"
+            :disabled="!canEditLines"
+            @change="onLineSpeaker(line.id, $event.target.value)"
+          >
+            <option value="">（无说话人 · 旁白）</option>
+            <option v-for="name in characterNameList" :key="name" :value="name">{{ name }}</option>
+            <option v-if="line.character && !characterNameList.includes(line.character)" :value="line.character">
+              {{ line.character }}（档案缺失）
+            </option>
+          </select>
+          <select
+            class="vl-select"
+            :value="line.type"
+            aria-label="行类型"
+            :disabled="!canEditLines"
+            @change="onLineType(line.id, $event.target.value)"
+          >
+            <option value="dialogue">对白</option>
+            <option value="narration">旁白 / 内心独白</option>
+          </select>
+          <span v-if="line.characterMissing" class="vl-badge warn">降级：说话人无角色档案</span>
+          <button v-if="line.characterMissing" class="btn ghost small" @click="goCharacters">去补角色档案</button>
+        </div>
+
+        <textarea
+          class="vl-text"
+          rows="2"
+          :value="line.text"
+          :disabled="!canEditLines"
+          :placeholder="line.type === 'narration' ? '输入旁白或内心独白…' : '输入台词…'"
+          @input="onLineText(line.id, $event.target.value)"
+        ></textarea>
+
+        <div class="vl-line-foot">
+          <label class="vl-field">
+            <span>{{ line.type === 'narration' && !line.character ? '旁白音色' : '本行音色' }}</span>
+            <select
+              class="vl-select"
+              :value="line.voice || ''"
+              :disabled="!canEditLines"
+              @change="onLineVoice(line.id, $event.target.value)"
+            >
+              <option value="">未指定（跟随角色默认音色）</option>
+              <option v-for="v in voiceSelectOptions" :key="v.id" :value="v.id">{{ v.name }}</option>
+            </select>
+          </label>
+          <button
+            class="btn ghost small"
+            :disabled="!line.voice || !line.synthesizable || linePreviewingId === line.id || !!activeJob"
+            :title="
+              !line.voice
+                ? '请先为该行选择音色'
+                : !line.synthesizable
+                  ? '空行无法试听'
+                  : activeJob
+                    ? '配音任务进行中，暂不能试听'
+                    : '试听本行音色'
+            "
+            @click="previewLineVoice(line)"
+          >
+            {{ linePreviewingId === line.id ? '合成中…' : '试听音色' }}
+          </button>
+          <span v-if="!line.voice" class="vl-hint">{{ line.voiceText }}</span>
+          <span v-if="line.fallback_reason" class="vl-fallback">降级原因：{{ line.fallback_reason }}</span>
+          <!--
+            后端实时逐行音色计划（line_plan）：未指定行内音色时告诉作者「实际会用
+            哪个声音、为什么」，已生成时补上该行的实测时长。前端不自己推算。
+          -->
+          <template v-if="linePlanBySource.get(line.index)">
+            <span class="vl-hint">
+              实际音色：{{ linePlanBySource.get(line.index).voice || '未知' }}
+              <template v-if="linePlanBySource.get(line.index).voiceSource === 'character'">（角色默认）</template>
+              <template v-else-if="linePlanBySource.get(line.index).voiceSource === 'narrator'">（旁白配置）</template>
+              <template v-else-if="linePlanBySource.get(line.index).voiceSource === 'global'">（全局默认）</template>
+              <template v-else-if="linePlanBySource.get(line.index).voiceSource === 'line'">（本行指定）</template>
+            </span>
+            <span v-if="linePlanBySource.get(line.index).measured" class="vl-hint">
+              实测 {{ num(linePlanBySource.get(line.index).duration) }} 秒
+            </span>
+          </template>
+          <span v-if="line.derived" class="vl-hint">由旧版 dialogue 派生，保存后转为逐行</span>
+        </div>
+      </div>
+
+      <!-- 空状态必须同时确认无音效标签，否则文案「没有…音效」会撒谎 -->
+      <p v-if="isSilentLinesShot" class="vl-empty">
+        该镜为纯画面镜头：没有台词、旁白与音效，可直接生成画面；需要配音时请回到分镜编辑补写台词。
+      </p>
+      <p v-else-if="!shotLines.length" class="vl-empty">
+        该镜没有台词与旁白，但带 {{ sfxTags.length }} 个音效标签（见下方音效区）；需要配音时请回到分镜编辑补写台词。
+      </p>
+
+      <audio
+        v-if="linePreviewUrl"
+        :src="linePreviewUrl"
+        controls
+        autoplay
+        class="vl-audio"
+        @ended="releaseLinePreview"
+        @error="releaseLinePreview"
+      ></audio>
+    </div>
+
+    <!-- ================= 音效标签与试听（T18） ================= -->
+    <div class="voice-sfx">
+      <div class="vs-head">
+        <strong>音效</strong>
+        <span v-if="sfxLoading" class="vl-hint">解析中…</span>
+        <span v-else-if="!sfxError && sfxTags.length" class="vl-hint">
+          {{ sfxResolution.resolvedCount }}/{{ sfxTags.length }} 命中
+          <template v-if="sfxProblemCount"> · {{ sfxProblemCount }} 个待处理</template>
+        </span>
+        <span v-else-if="!sfxError" class="vl-hint">该镜没有音效标签</span>
+      </div>
+
+      <p v-if="sfxError" class="error">音效解析失败：{{ sfxError }}</p>
+
+      <ul v-if="sfxTags.length" class="vs-chips">
+        <li v-for="item in sfxItems" :key="item.tag" class="vs-chip" :class="item.resolved ? 'ok' : 'warn'">
+          <span class="vs-tag">{{ item.tag }}</span>
+          <span class="vs-state">{{ item.label }}</span>
+          <button
+            v-if="item.resolved && item.assetId"
+            class="btn ghost small"
+            @click="toggleSfxPlay(item)"
+          >{{ playingSfxTag === item.tag ? '停止' : '试听' }}</button>
+          <span v-else class="vl-hint" :title="item.message || ''">未命中</span>
+          <button
+            class="btn ghost small"
+            :disabled="!canEditLines || !!linesBusy"
+            :title="canEditLines ? '移除该音效标签' : '当前为只读展示，无法移除标签'"
+            @click="removeSfxTag(item.tag)"
+          >移除</button>
+        </li>
+      </ul>
+
+      <p v-if="sfxResolution.degradedItems.length" class="voice-warn">
+        未命中音效库的标签：
+        <span v-for="item in sfxResolution.degradedItems" :key="`d-${item.tag}`" class="vs-degraded">
+          {{ item.tag }}（{{ item.message || item.label }}）
+        </span>
+        <button class="btn ghost small" @click="goSfxUpload">去上传音效</button>
+      </p>
+
+      <audio
+        v-for="item in sfxItems.filter((row) => playingSfxTag === row.tag)"
+        :key="`audio-${item.tag}`"
+        :src="sfxAudioUrl(item.assetId)"
+        controls
+        autoplay
+        class="vl-audio"
+        @ended="playingSfxTag = ''"
+        @error="onSfxAudioError(item)"
+      ></audio>
+      <p v-if="sfxAudioError" class="error">{{ sfxAudioError }}</p>
+
+      <div class="vs-actions">
+        <button
+          class="btn secondary small"
+          :disabled="!canEditLines || !!activeJob || !!linesBusy || (!sfxPickerOpen && !canAddSfxTag)"
+          :title="
+            !canEditLines
+              ? '当前为只读展示，无法修改音效'
+              : activeJob
+                ? '配音任务进行中，暂不能改音效'
+                : !sfxPickerOpen && !canAddSfxTag
+                  ? `音效标签已达上限 ${lineContext.maxSfxTags} 个，请先移除不用的标签`
+                  : '从项目音效库添加标签'
+          "
+          @click="toggleSfxPicker"
+        >{{ sfxPickerOpen ? '收起音效库' : '从音效库添加' }}</button>
+        <span class="vl-hint">{{ sfxTags.length }}/{{ lineContext.maxSfxTags }} 个标签</span>
+      </div>
+
+      <div v-if="sfxPickerOpen" class="vs-picker">
+        <p v-if="sfxAssetsLoading" class="vl-hint">正在读取项目音效库…</p>
+        <p v-else-if="sfxAssetsError" class="error">{{ sfxAssetsError }}</p>
+        <template v-else-if="sfxAssetTags.length">
+          <p class="vl-hint">点击标签加入本镜（最多 {{ lineContext.maxSfxTags }} 个）：</p>
+          <div class="vs-picker-tags">
+            <button
+              v-for="tag in sfxAssetTags"
+              :key="tag"
+              class="btn ghost small"
+              :disabled="sfxTags.includes(tag) || !!linesBusy"
+              @click="addSfxTag(tag)"
+            >{{ sfxTags.includes(tag) ? `✓ ${tag}` : `+ ${tag}` }}</button>
+          </div>
+        </template>
+        <p v-else class="vl-hint">
+          项目音效库里还没有带标签的音效。
+          <button class="btn ghost small" @click="goSfxUpload">去上传音效</button>
+        </p>
+      </div>
+    </div>
+
     <div class="voice-actions">
       <button class="btn secondary" :disabled="previewing || busy || !hasDialogue" @click="preview">
         {{ previewing ? '试听合成中…' : '试听' }}
@@ -1032,4 +1787,32 @@ onBeforeUnmount(() => {
 .voice-version .btn{justify-self:end}
 .voice-empty{font-size:12px;color:var(--text-tertiary);margin-top:16px}
 @media(max-width:820px){.voice-heading{flex-direction:column}.voice-heading-actions{width:100%}.voice-heading-actions .btn{flex:1}.voice-form{grid-template-columns:1fr 1fr}.vt-grid{grid-template-columns:1fr 1fr}.voice-version{grid-template-columns:1fr}.voice-version .btn{justify-self:start}}
+/* ===== T18：逐行台词与音效 ===== */
+.voice-lines,.voice-sfx{margin-top:14px;padding:14px;border:1px solid var(--border);border-radius:10px;background:var(--page);display:flex;flex-direction:column;gap:10px}
+.vl-head,.vs-head{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap}
+.vl-head strong,.vs-head strong{font-size:13px}
+.vl-hint{font-size:11px;color:var(--text-tertiary);line-height:1.6}
+.vl-fallback{font-size:11px;color:#8a6316}
+.vl-line{border:1px solid var(--border);border-radius:9px;padding:9px 10px;background:var(--surface);display:flex;flex-direction:column;gap:7px}
+.vl-line-head{display:flex;align-items:center;gap:7px;flex-wrap:wrap}
+.vl-line-foot{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.vl-field{display:flex;align-items:center;gap:6px;font-size:11px;color:var(--text-secondary)}
+.vl-select{border:1px solid var(--border);border-radius:7px;padding:4px 6px;font-size:11px;background:var(--page);color:var(--text);max-width:200px}
+.vl-text{width:100%;resize:vertical;border:1px solid var(--border);border-radius:7px;padding:7px 9px;font:inherit;font-size:13px;background:var(--page);color:var(--text)}
+.vl-badge{font-size:11px;padding:2px 8px;border-radius:999px;border:1px solid var(--border);background:var(--surface);color:var(--text-secondary);white-space:nowrap}
+.vl-badge.t-dialogue{color:var(--accent);border-color:var(--accent)}
+.vl-badge.t-narration{color:#6a4fb3;border-color:#b9a6e6}
+.vl-badge.warn{color:#8a6316;border-color:#d8b45c;background:rgba(196,148,42,.12)}
+.vl-empty{margin:0;font-size:12px;color:var(--text-secondary);line-height:1.7}
+.vl-audio{width:100%;max-width:360px;height:32px}
+.vs-chips{list-style:none;margin:0;padding:0;display:flex;flex-wrap:wrap;gap:7px}
+.vs-chip{display:flex;align-items:center;gap:6px;padding:4px 8px;border-radius:999px;border:1px solid var(--border);background:var(--surface);font-size:11px}
+.vs-chip.ok{border-color:rgba(60,150,100,.45)}
+.vs-chip.warn{border-color:#d8b45c;background:rgba(196,148,42,.1)}
+.vs-tag{font-weight:600}
+.vs-state{color:var(--text-tertiary)}
+.vs-degraded{margin-right:6px}
+.vs-actions{display:flex;gap:7px;flex-wrap:wrap}
+.vs-picker{border-top:1px dashed var(--border);padding-top:9px;display:flex;flex-direction:column;gap:7px}
+.vs-picker-tags{display:flex;flex-wrap:wrap;gap:6px}
 </style>

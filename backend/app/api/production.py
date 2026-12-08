@@ -253,15 +253,74 @@ def storyboard_quality(episode_id: str, db: Session = Depends(get_db)):
 
 @router.put("/shots/{shot_id}/production")
 def update_shot(shot_id: str, values: dict = Body(...), db: Session = Depends(get_db)):
+    """单镜原地更新。
+
+    T18：白名单补上 ``lines`` / ``sfx``。此前只有分镜**导入**入口能落这两列，
+    前端为了改一行台词被迫调 ``POST /projects/{pid}/episodes/import``——那个
+    接口每次都新建一整集（新 Episode + 全新 Shot id），旧 id 立即失效，库内
+    还会堆垃圾剧集。这里原地写同一个 Shot，id 不变、不产生任何新记录。
+
+    ``lines`` 缺失（None）表示「本次不改音频行」，与 ``[]``（显式清空）必须
+    区分开：否则只改时长/画面的保存会把已有台词行清空。
+    """
     shot = episode_service.get_shot(db, shot_id)
-    allowed = {"shot_index", "duration", "scene", "camera", "action", "dialogue", "visual_prompt", "custom_prompt", "custom_negative_prompt"}
+    allowed = {
+        "shot_index", "duration", "scene", "camera", "action", "dialogue",
+        "visual_prompt", "custom_prompt", "custom_negative_prompt",
+    }
     for key, value in values.items():
         if key in allowed:
             setattr(shot, key, value)
     if "characters" in values:
         shot.characters_json = json.dumps(values["characters"], ensure_ascii=False)
+
+    audio_lines = None
+    lines_touched = "lines" in values
+    # 注意「字段存在」与 truthiness 是两件事：``lines: []`` 必须走**清空**分支，
+    # 绝不能落进下面的归一化——``normalize_audio_lines([])`` 会按旧剧本兼容口径
+    # 从 ``dialogue`` 回填一行，等于用户点了清空、台词又原样回来。
+    # （本轮修复的真实缺陷：旧写法 ``values.get("lines") is not None`` 对 ``[]``
+    # 恒为真，清空分支是死代码。）
+    if lines_touched and values.get("lines") == []:
+        # 只动音频行本身，绝不越权改展示字段。落库写空字符串而不是 ``[]``：
+        #   1. 启动迁移的兼容回填只处理 ``NULL`` / ``[]`` 的老数据；``''`` 是作者
+        #      亲手清空后留下的显式状态，必须区分，否则重启会把清空动作静默回滚；
+        #   2. 读接口把「NULL / 空字符串 / []」统一归一化为 ``[]``（见
+        #      episode_service._load_json_list），对外契约不变。
+        shot.audio_lines_json = ""
+    elif lines_touched and values.get("lines") is not None:
+        # 归一化与导入路径**同一个函数**：非法 type / 空 text / 行内 voice /
+        # 超限 → 中文 422，两条写入路径不可能漂移。
+        # 旧镜头只给 dialogue 时按原口径包装成一行（那是「没传行」的兼容口径）。
+        audio_lines = episode_service.normalize_audio_lines(
+            values.get("lines"), dialogue=shot.dialogue
+        )
+        shot.audio_lines_json = json.dumps(audio_lines, ensure_ascii=False)
+    # 显式 ``lines: null`` 与缺字段同义：本接口不替调用方做「清空」决定。
+    # ``shot.dialogue`` 是展示用原文，只由上方 allowed 白名单里的显式传值决定，
+    # 这里绝不顺手置 None——否则「清空台词行」会连带抹掉作者原文，并迫使前端
+    # 每次保存都回传 dialogue 才能保住它（隐性契约）。
+    sfx_tags = None
+    if values.get("sfx") is not None or values.get("sfx_tags") is not None:
+        raw_tags = values.get("sfx") if values.get("sfx") is not None else values.get("sfx_tags")
+        sfx_tags = episode_service.normalize_sfx_tags(raw_tags)
+        shot.sfx_tags_json = json.dumps(sfx_tags, ensure_ascii=False)
+    if audio_lines and "dialogue" not in values:
+        # dialogue 是下游的展示/派生字段：调用方显式给了 dialogue 就用它的原值
+        # （与导入路径一致，不做冒号改写）；否则由**对白行**重新派生。
+        #
+        # 这里必须无条件重算：作者把镜头改成「只剩旁白」时，派生结果是 ``None``，
+        # 旧实现只在 ``derived`` 为真时才赋值，于是过期的旧对白永远留在展示字段
+        # 里（配音/字幕/导出都按 dialogue 判「有没有台词」，等于凭空多出一句）。
+        # 与导入路径 episode_service.import_episode 的 ``derive_dialogue`` 口径一致。
+        # 显式清空 ``lines: []`` 不走这里：那条路径只清音频行、不动作者原文。
+        shot.dialogue = episode_service.derive_dialogue(audio_lines)
     shot.production_outdated = True
     db.commit()
+    # 重新取一次：commit 之后归还给调用方/测试的 session 可能仍握着旧对象，
+    # 直接复用会让读回的 lines「看起来没保存」。expire_all 后重新加载，保证
+    # 接口返回的就是库里的真实值（前端据此刷新，不靠猜）。
+    db.expire_all()
     return episode_service.get_shot_out(db, shot_id)
 
 

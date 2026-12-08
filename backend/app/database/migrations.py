@@ -551,9 +551,12 @@ def migrate_shot_audio_lines() -> dict:
             conn.execute(text(ddl))
             added.append(column)
         # 无论本轮是否新加列，都把「空数组」统一成规范形态，避免 NULL 逃出去。
+        # 注意 ``audio_lines_json = ''`` **不是**脏数据：单镜原地更新接口用它表示
+        # 「作者显式清空了音频行」（``[]`` 则保留给启动回填的旧剧本兼容口径），
+        # 这里绝不归一化它，否则重启会把清空动作静默回滚。
         conn.execute(text(
             "UPDATE shots SET audio_lines_json = '[]' "
-            "WHERE audio_lines_json IS NULL OR TRIM(audio_lines_json) = ''"
+            "WHERE audio_lines_json IS NULL"
         ))
         conn.execute(text(
             "UPDATE shots SET sfx_tags_json = '[]' "
@@ -570,6 +573,10 @@ def _backfill_shot_audio_lines() -> int:
     历史 Shot 只有 ``dialogue`` 字符串，读接口需要 ``lines`` 才能结构化作答；
     这里把它包装成一条 dialogue 行，说话人前缀按 ``split_speaker`` 拆出来，
     派生结果与「旧剧本导入」路径完全一致。返回被回填的行数。
+
+    回填条件刻意**排除空字符串**：单镜原地更新接口用 ``audio_lines_json = ''``
+    表示「作者显式清空了音频行」，``NULL`` / ``[]`` 才是「还没被编辑过的老数据」。
+    否则每次重启都会把用户的清空动作静默回滚成旧台词。
     """
     from app.services.voice_generation_service import split_speaker
 
@@ -578,7 +585,7 @@ def _backfill_shot_audio_lines() -> int:
         rows = conn.execute(text(
             "SELECT id, dialogue FROM shots "
             "WHERE dialogue IS NOT NULL AND TRIM(dialogue) <> '' "
-            "AND (audio_lines_json IS NULL OR TRIM(audio_lines_json) IN ('', '[]'))"
+            "AND (audio_lines_json IS NULL OR TRIM(audio_lines_json) = '[]')"
         )).all()
     if not rows:
         return 0

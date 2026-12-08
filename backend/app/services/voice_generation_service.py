@@ -47,10 +47,8 @@ from app.providers.tts_provider import (
 )
 from app.services import asset_service
 from app.services.episode_service import get_shot
+from app.services.enums import VOICE_TARGET_TYPE as TARGET_TYPE
 from app.services.image_generation_service import _job_out
-
-#: 配音在 ``GenerationJob`` 里的目标类型标记。
-TARGET_TYPE = "voice"
 
 #: Provider 抛出的取消标记，worker 会把它转成 cancelled 而不是 failed。
 CANCEL_MARKER = "GENERATION_CANCELLED_BY_USER"
@@ -463,6 +461,103 @@ def _timing_row(db: Session, shot: Shot) -> tuple[dict, ShotVoice | None]:
     return shot_timing(shot, voice, fell_back), voice
 
 
+def frozen_line_plan(job: GenerationJob | None) -> list[dict] | None:
+    """读取任务快照里冻结的逐行计划（无快照 / 整段合成时返回 ``None``）。
+
+    纯读、容错：快照可能来自更老的版本、也可能被手工改坏，这里绝不抛异常。
+    ``None`` 表示「该任务按整段合成」，与空列表区分开（后者同样按整段处理，
+    但语义上不应出现）。
+    """
+    if job is None:
+        return None
+    try:
+        payload = json.loads(job.reference_override or "{}")
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    lines = payload.get("lines")
+    if not isinstance(lines, list) or not lines:
+        return None
+    return [row for row in lines if isinstance(row, dict)]
+
+
+#: 逐行状态里几种「非成功终态」的显式标记：前端必须能区分「失败」「已取消」
+#: 与「还没开始」，绝不允许把它们统一折叠成「N 行待生成」。
+_NON_SUCCESS_TERMINAL = ("failed", "cancelled")
+
+
+def _line_state(plan: list[dict] | None, status: str | None) -> dict:
+    """把「冻结的行计划 + 任务状态」折算成逐行进度（真实状态，不伪造百分比）。
+
+    ``done`` 只在该任务**已完成**时才对全部行成立：合成是逐行串行、没有可靠的
+    行内进度回传，凭空插值就是假进度。进行中时把已完成行数交给前端展示
+    「第 N 行待生成」，并由前端明确标注「无逐行进度」。
+
+    失败 / 取消必须**原样透出**（``status`` 为 ``failed`` / ``cancelled``，
+    ``failed_lines`` 记录受影响行数，``pending`` 归零）：否则前端会把「合成失败，
+    12 行一句没出」渲染成「12 行待生成」，用「待生成」掩盖异常分支。
+    """
+    rows = plan or []
+    total = len(rows)
+    completed = status == "completed"
+    failed = status in _NON_SUCCESS_TERMINAL
+    done = total if completed else 0
+    return {
+        "total": total,
+        "done": done,
+        "pending": 0 if failed else max(0, total - done),
+        "status": status,
+        "failed": failed,
+        "failed_lines": total if failed else 0,
+        "per_line_progress": False,
+    }
+
+
+def _line_history_map(job: GenerationJob | None) -> dict[int, dict]:
+    """最近一次任务快照里的逐行音色 → ``{source_index: row}``（纯读、容错）。"""
+    rows = frozen_line_plan(job)
+    if not rows:
+        return {}
+    mapping: dict[int, dict] = {}
+    for index, row in enumerate(rows, start=1):
+        key = row.get("source_index")
+        key = key if isinstance(key, int) else index
+        mapping[key] = {
+            "voice": str(row.get("voice") or "").strip() or None,
+            "text": row.get("text"),
+            "fallback_reason": row.get("fallback_reason"),
+        }
+    return mapping
+
+
+def _line_version_map(voice: ShotVoice | None) -> dict[int, dict]:
+    """已生成配音版本里的逐行实测时长 → ``{source_index: {"duration": float}}``。
+
+    旧版本（整段合成）``lines_json`` 是 ``[]``，这里返回空字典，前端因此显示
+    「历史整段配音」而不是伪造逐行时长。
+    """
+    if voice is None:
+        return {}
+    try:
+        payload = json.loads(voice.lines_json or "[]")
+    except (TypeError, ValueError):
+        return {}
+    if not isinstance(payload, list):
+        return {}
+    mapping: dict[int, dict] = {}
+    for index, row in enumerate(payload, start=1):
+        if not isinstance(row, dict):
+            continue
+        key = row.get("source_index")
+        key = key if isinstance(key, int) else index
+        duration = row.get("duration")
+        mapping[key] = {
+            "duration": float(duration) if isinstance(duration, (int, float)) else None
+        }
+    return mapping
+
+
 def _active_job(db: Session, shot_id: str) -> GenerationJob | None:
     return (
         db.query(GenerationJob)
@@ -494,6 +589,7 @@ VOICE_SOURCE_EXPLICIT = "explicit"      # 用户在本次请求里显式指定
 VOICE_SOURCE_CHARACTER = "character"    # 回退到角色档案的默认音色
 VOICE_SOURCE_GLOBAL = "global"          # 回退到 backend/.env 的全局默认
 VOICE_SOURCE_NARRATOR = "narrator"      # 旁白音色配置（NARRATOR_VOICE / Profile）
+VOICE_SOURCE_LINE = "line"              # 该行自带的行内音色（逐行编辑时指定）
 
 
 def narrator_voice(profile: dict | None = None) -> str:
@@ -720,16 +816,25 @@ def _line_voice(
     """解析单行音色，返回 ``(voice, source, fallback_reason)``。
 
     解析链（与整段配音的 :func:`resolve_shot_voice` 保持同一口径）：
+        0. 该行自己写了 ``voice``（行内音色）→ 用它，来源标记 ``line``；
         1. 用户显式指定音色 → 全部行都用它（含旁白行，显式优先）；
         2. ``dialogue`` 行 → 说话人角色的 ``default_voice``；
         3. ``narration`` 且带 ``character``（内心独白）→ 该角色音色；
         4. ``narration`` 且无 ``character``（纯旁白）→ 旁白音色配置；
         5. 任一步解析不到 → 全局默认音色，并把**原因**写进 ``fallback_reason``
            （显式降级：不阻断流程，但产物自己解释自己）。
+
+    行内音色排在「整镜显式指定」之前还是之后？——**行内优先**：作者在面板里
+    针对某一行单独挑了音色，那是比整镜参数更具体、更晚做出的决定；整镜参数
+    只是「没单独指定行的默认值」。两者都冻结进快照，执行期不再重算。
     """
     line_type = str(line.get("type") or "dialogue").strip().lower()
     character_name = line.get("character")
     character_name = str(character_name).strip() if character_name else ""
+
+    line_voice = str(line.get("voice") or "").strip()
+    if line_voice:
+        return line_voice, VOICE_SOURCE_LINE, None
 
     if explicit:
         return explicit, VOICE_SOURCE_EXPLICIT, None
@@ -1020,16 +1125,6 @@ def create_job(
 
     _, default_text = split_speaker(shot.dialogue)
     final_text = (text or "").strip() or default_text
-    if not final_text:
-        raise HTTPException(
-            status_code=400,
-            detail="该分镜没有台词，请先填写台词或指定要配音的文本",
-        )
-
-    # 音色回退：显式指定 → 角色默认音色 → backend/.env 全局默认。
-    # 解析结果随后被冻结进 task 快照，排队期间改角色档案不会让任务漂移。
-    resolution = resolve_shot_voice(db, shot, voice)
-    chosen_voice = resolution["voice"]
 
     # T15：逐行音色计划也在**创建时**一次算好并冻结。执行期只读快照，
     # 因此排队期间改角色音色 / 旁白音色都不会让已完成的任务「漂移」。
@@ -1040,6 +1135,27 @@ def create_job(
     if not line_plan:
         # 冻结 None 而不是 []：明确表达「本次是整段合成」，前端不会被空数组误导
         line_plan = None
+    if not final_text:
+        # T18 纯旁白镜头：``derive_dialogue`` 明确排除 narration，纯旁白镜头的
+        # ``shot.dialogue`` 必然是 None。旧门槛只看 dialogue，导致这类镜头被
+        # 400 拦死——而它们恰恰是逐行配音最需要支持的场景。
+        # 这里退回「全部旁白/对白行拼起来的完整原文」，仍然一句话都没有时才拒绝。
+        if line_plan:
+            final_text = "\n".join(
+                str(row.get("text") or "").strip()
+                for row in line_plan
+                if str(row.get("text") or "").strip()
+            )
+    if not final_text:
+        raise HTTPException(
+            status_code=400,
+            detail="该分镜没有台词或旁白，请先填写台词或指定要配音的文本",
+        )
+
+    # 音色回退：显式指定 → 角色默认音色 → backend/.env 全局默认。
+    # 解析结果随后被冻结进 task 快照，排队期间改角色档案不会让任务漂移。
+    resolution = resolve_shot_voice(db, shot, voice)
+    chosen_voice = resolution["voice"]
     try:
         checked_rate, checked_pitch, checked_volume = normalize_voice_options(
             rate, pitch, volume,
@@ -1136,12 +1252,55 @@ def list_shot_voices(db: Session, shot_id: str) -> dict:
     # 该镜头「不显式指定 voice 时会用哪个声音」——前端下拉默认选中它，
     # 避免作者每次配音都要重新挑一次角色音色。
     recommendation = resolve_shot_voice(db, shot)
+    episode = db.get(Episode, shot.episode_id)
+    project_id = episode.project_id if episode else None
+    # T18 读接口逐行字段：把「落库的音频行 + 音效标签 + 实时推导的逐行音色计划」
+    # 一次下发给前端。此前面板只能拿到 dialogue 字符串与配音版本，展示「每行
+    # 音色 / 为什么回退 / 逐行生成进度」在客观上不可能，只能前端自己瞎猜。
+    # 计划是**实时只读**推导：未生成配音时也有值；已生成时每行再叠加最近一次
+    # 任务快照里冻结的音量/降级原因与该版本落库的实测时长。
+    from app.services.episode_service import MAX_AUDIO_LINES, MAX_SFX_TAGS, _load_json_list
+
+    stored_lines = shot_audio_lines(shot)
+    line_plan = build_line_plan(db, shot) or []
+    history_map = _line_history_map(last)
+    version_map = _line_version_map(selected)
+    merged_plan = []
+    for row in line_plan:
+        source_index = row.get("source_index")
+        history = history_map.get(source_index) or {}
+        version_row = version_map.get(source_index) or {}
+        merged_plan.append(
+            {
+                **row,
+                # 最近一次任务快照里这些行是真实送进 TTS 的；没有历史时留空，
+                # 前端据此区分「计划」与「已生成」而不是伪造状态。
+                "snapshot_voice": history.get("voice"),
+                "snapshot_text": history.get("text"),
+                "fallback_reason": row.get("fallback_reason") or history.get("fallback_reason"),
+                "duration": version_row.get("duration", row.get("duration")),
+                "measured": version_row.get("duration") is not None,
+            }
+        )
     return {
         "shot_id": shot_id,
         # 供前端直接发起「整集配音」，无需再猜剧集归属
         "episode_id": shot.episode_id,
+        # T18：面板需要 project_id 才能列角色档案、项目音效库与提交行编辑，
+        # 缺它会让面板在真实调用点退化成只读（此前父级漏传即全盘误报）。
+        "project_id": project_id,
         "shot_index": shot.shot_index,
         "dialogue": shot.dialogue,
+        # T18：落库的逐行音频行与音效标签（读取容错，脏 JSON 退化为 []）
+        "lines": stored_lines,
+        "sfx_tags": _load_json_list(getattr(shot, "sfx_tags_json", None)),
+        "line_count": len(line_plan),
+        # 实时只读的逐行音色计划（含 voice / voice_source / fallback_reason /
+        # 已生成版本的行时长），前端只负责渲染，不自行推断音色归属。
+        "line_plan": merged_plan,
+        # 上限由后端口径唯一下发，前端禁止再写死数字（曾出现前端 6 / 后端 3 漂移）
+        "max_audio_lines": MAX_AUDIO_LINES,
+        "max_sfx_tags": MAX_SFX_TAGS,
         "speaker": speaker,
         "default_text": line,
         "default_voice": default_voice(),
