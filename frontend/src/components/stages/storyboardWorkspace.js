@@ -790,21 +790,53 @@ export function resolveLineContext(payload, fallback = {}) {
 /**
  * 后端 `line_plan`（实时逐行音色计划）→ 面板逐行音色视图模型。
  *
- * 每项固定字段（UI 契约测试锁定）：`{sourceIndex, type, character, text, voice,
- * voiceSource, fallbackReason, duration, measured}`。空/脏输入返回 `[]`，
+ * 每项固定字段（UI 契约测试锁定）：`{sourceIndex, index, type, character, text,
+ * voice, voiceSource, fallbackReason, duration, measured}`。空/脏输入返回 `[]`，
  * 面板据此显示「该镜暂无结构化音频行」，绝不伪造每行音色。
+ *
+ * 下标口径（T18 缺陷修复，契约测试锁定）：后端 `build_line_plan` 的 `source_index`
+ * 是 **1 基**（第 1 行 = 1），而 `normalizeAudioLines` 产出的 `line.index` 是
+ * **0 基**（第 1 行 = 0）。面板用 `linePlanBySource.get(line.index)` 取该行的实际
+ * 音色，因此 `index` 必须与 `line.index` 同口径 = `sourceIndex - 1`；`sourceIndex`
+ * 原样保留，供需要展示「第 N 行」或与后端字段对齐的场景使用。
+ *
+ * 两个已修的边界（契约测试锁定，避免「键撞车 / 键错位」这类静默错行）：
+ *   * `source_index < 1` 不是合法的 1 基值（`Number.isInteger(0)` 为真，早先会被
+ *     clamp 成 0 并与真正的第 1 行撞同一个 Map 键，导致音色/时长被静默覆盖）
+ *     → 视同缺失，与 `normalizeAudioLines` 一致，只接受正整数；
+ *   * 缺省 `source_index` 时用**原始数组位置**（过滤前）推导，而不是 `.filter()`
+ *     之后的序号——`normalizeAudioLines` 的 `line.index` 取自未过滤的原始位置，
+ *     用过滤后序号会在脏行之后整体错位一行。
  */
 export function normalizeLinePlan(payload) {
   const raw = payload && typeof payload === 'object' ? payload : {};
   const rows = Array.isArray(raw.line_plan) ? raw.line_plan : [];
+  // 第一遍：只认合法的 1 基正整数（0 / 负数 / 小数一律视同缺失）。
+  const declared = rows.map((row) =>
+    row && typeof row === 'object' && Number.isInteger(row.source_index) && row.source_index >= 1
+      ? row.source_index
+      : null
+  );
+  const taken = new Set(declared.filter((value) => value !== null));
+  // 第二遍：缺省/非法 source_index 用「原始数组位置」推导（与 normalizeAudioLines 的
+  // line.index 同源，脏行不会被吞掉序号），但若该值已被别的行显式占用，就顺延到
+  // 下一个空位——否则两行会落在同一个 Map 键上，音色/时长被静默覆盖。
+  let cursor = 1;
+  const resolved = declared.map((value) => {
+    if (value !== null) return value;
+    while (taken.has(cursor)) cursor += 1;
+    taken.add(cursor);
+    return cursor;
+  });
   return rows
-    .filter((row) => row && typeof row === 'object')
-    .map((row, index) => {
-      const sourceIndex = Number.isInteger(row.source_index) ? row.source_index : index + 1;
+    .map((row, position) => ({ row, position, sourceIndex: resolved[position] }))
+    .filter(({ row }) => row && typeof row === 'object')
+    .map(({ row, sourceIndex }) => {
       const duration = Number(row.duration);
       return {
         sourceIndex,
-        index: Number.isInteger(row.index) ? row.index : index + 1,
+        // 0 基：与 normalizeAudioLines 的 line.index 对齐，供 linePlanBySource 直接命中。
+        index: sourceIndex - 1,
         type: normalizeLineType(row.type) || 'narration',
         character: safeString(row.character).trim() || null,
         text: safeString(row.text),
@@ -882,4 +914,233 @@ export function buildShotLinesPayload(lines, sfx, dialogue = null) {
   }
   if (dialogue !== null && dialogue !== undefined) payload.dialogue = safeString(dialogue);
   return payload;
+}
+
+/**
+ * 引导按钮（「去补角色档案」/「去上传音效」）的**唯一**可点性判定口径。
+ *
+ * 背景（上一轮返工根因）：面板里 `guideActionAttrs()` 与模板 `:disabled`
+ * 各自调用一次 `resolveGuideAction()`，两处逻辑可以悄悄漂移——按钮显示可点、
+ * 点下去却走另一条分支，就是典型的静默死按钮。现在把判定压成这一个纯函数，
+ * 面板只做「调用 + 渲染」，契约测试直接 import 它测三个分支。
+ *
+ * `mode` 的三种真实行为：
+ *   * `upload` —— 音效引导 + 父级已接线：交给父级上传入口；
+ *   * `upload` —— 音效引导 + 父级**未**接线：面板内的真实上传入口
+ *     （隐藏 file input → POST /projects/{id}/sfx-assets），绝不是本机 curl 手册；
+ *   * `hint`   —— 角色引导 + 父级未接线：本仓没有「角色资产」独立页面，
+ *     只能发事件 + 就地中文说明，并把该降级冻结进生成快照 notes，绝不伪称跳转。
+ *
+ * 缺 projectId 一律 `enabled: false`（无项目就无从定位角色档案 / 音效库），
+ * 并给出与按钮 title 完全一致的中文原因。
+ *
+ * @param {{kind?: string, hasProject?: boolean, listenerAttached?: boolean}} input
+ * @returns {{kind: string, enabled: boolean, mode: 'emit'|'upload'|'hint', reason: string}}
+ */
+export function resolveGuideActionState(input = {}) {
+  const raw = input && typeof input === 'object' ? input : {};
+  const kind = raw.kind;
+  const hasProject = Boolean(raw.hasProject);
+  const listenerAttached = Boolean(raw.listenerAttached);
+  const normalizedKind = safeString(kind);
+  const isSfx = normalizedKind === 'go-sfx-upload';
+  const isCharacters = normalizedKind === 'go-characters';
+  if (!isSfx && !isCharacters) {
+    return { kind: normalizedKind, enabled: false, mode: 'hint', reason: '未知的引导目标，按钮不可用' };
+  }
+  if (!hasProject) {
+    return {
+      kind: normalizedKind,
+      enabled: false,
+      mode: isSfx ? 'upload' : 'hint',
+      reason: isSfx ? '请先选择项目，才能定位到音效库' : '请先选择项目，才能定位到角色档案',
+    };
+  }
+  if (listenerAttached) {
+    return {
+      kind: normalizedKind,
+      enabled: true,
+      mode: 'emit',
+      reason: isSfx ? '前往音效资产上传缺失的音效' : '前往角色资产补建该说话人的角色档案',
+    };
+  }
+  if (isSfx) {
+    // 音效：即使父级没接线，面板自己就能真实上传（不是手册、不是死按钮）。
+    return {
+      kind: normalizedKind,
+      enabled: true,
+      mode: 'upload',
+      reason: '在本面板内选择音频文件上传到项目音效库（按当前标签打标）',
+    };
+  }
+  return {
+    kind: normalizedKind,
+    enabled: true,
+    mode: 'hint',
+    reason: '当前页未接角色入口，点击查看补建角色档案的具体路径',
+  };
+}
+
+/**
+ * 引导事件是否已被父级接线：显式声明优先，vnode 嗅探只作兜底。
+ *
+ * 为什么显式声明必须优先：`resolveGuideActionState` 的 `'emit'` 分支过去完全
+ * 依赖组件嗅探 `instance.vnode.props` 的 `onGoSfxUpload` 键——父级用
+ * `@go-sfx-upload` 直写时能命中，但一旦经过 `v-bind` 对象、scoped 插槽传参或
+ * 中间 wrapper 转发，键可能不存在，判定会静默回落到 hint/upload 分支（按钮
+ * 文案与真实行为不符）。因此面板新增显式 props（`goCharactersAttached` /
+ * `goSfxUploadAttached`），父级一旦显式声明就以其为准；未声明（null）时才
+ * 退回 vnode 嗅探，保持既有调用方零变化。
+ *
+ * @param {{explicit?: boolean|null, vnodeProps?: object|null, kind?: string}} input
+ * @returns {boolean} 父级是否监听了该引导事件
+ */
+export function resolveGuideListenerAttached(input = {}) {
+  const raw = input && typeof input === 'object' ? input : {};
+  if (typeof raw.explicit === 'boolean') return raw.explicit;
+  const props = raw.vnodeProps && typeof raw.vnodeProps === 'object' ? raw.vnodeProps : {};
+  const kind = safeString(raw.kind);
+  if (!kind) return false;
+  const key = 'on' + kind.replace(/(^|-)([a-z])/g, (_, __, ch) => ch.toUpperCase());
+  return Object.prototype.hasOwnProperty.call(props, key);
+}
+
+/**
+ * 音效上传成功后的回执文案（唯一组装口径，面板只负责渲染）。
+ *
+ * 为什么必须纯函数化（T18 阻断 Bug 的根因）：旧实现先写「已上传…正在重新解析」，
+ * 等 `loadSfxResolution()` 结束后再**无条件**追加「仍有 N 个标签未命中」——
+ * 而 `loadSfxResolution()` 内部吞异常，失败时计数来自旧数据（或被清空），
+ * 于是「网络失败」也会被拼成确定性的「仍有 N 个未命中」，既覆盖成功回执又
+ * 基于过期状态撒谎。现在的纪律：
+ *
+ *   1. 成功回执只陈述上传接口的确定事实（文件名 + 接口返回的标签）；
+ *   2. 「仍有 N 个未命中」只在**重新解析真的成功**（refreshFailed=false）且
+ *      计数 > 0 时才追加，并明确这是重新解析后的结论；
+ *   3. 重新解析失败时绝不引用计数，改为如实说明「命中情况刷新失败」。
+ *
+ * @param {{fileName?: string, tags?: string[], problemCount?: number|null, refreshFailed?: boolean}} input
+ * @returns {string} 面板 notice 文案
+ */
+export function buildSfxUploadNotice(input = {}) {
+  const raw = input && typeof input === 'object' ? input : {};
+  const name = safeString(raw.fileName).trim() || '音频文件';
+  const tags = (Array.isArray(raw.tags) ? raw.tags : [])
+    .map((tag) => safeString(tag).trim())
+    .filter(Boolean);
+  const tagText = tags.length ? `，标签：${tags.join('、')}` : '';
+  const receipt = `已上传音效「${name}」${tagText}`;
+
+  if (raw.refreshFailed === true) {
+    return `${receipt}。但本镜命中情况刷新失败，上方可能仍显示旧结果，请点「刷新状态」重试。`;
+  }
+  // 没有镜头可解析是**中立**状态：既不能说「已全部命中」（假的绿），
+  // 也不能说「刷新失败」（把「无需解析」谎报成故障）。
+  if (raw.unresolved === true) {
+    return `${receipt}。当前没有可解析的镜头，无法确认本镜命中情况。`;
+  }
+  const count = Number(raw.problemCount);
+  if (Number.isFinite(count) && count > 0) {
+    return `${receipt}。重新解析后本镜仍有 ${Math.floor(count)} 个音效标签未命中，请确认上传时打的标签与本镜标签一致。`;
+  }
+  return `${receipt}。本镜音效标签已全部命中。`;
+}
+
+// =====================================================================
+// T18 · 音效上传打标与试听前置条件（与后端契约对齐）
+// ---------------------------------------------------------------------
+// 上传一个音频文件只能绑定它真实代表的几个标签：把整镜 sfx_tags 顺手塞给
+// 单个文件会让「雨声.mp3」同时顶掉「雷声 / 关门声」并显示假命中。
+// =====================================================================
+
+/** 与后端 asset_service._SFX_TAG_TOKEN_RE 逐字一致：小写字母开头，后接小写字母/数字/下划线。 */
+export const SFX_TAG_TOKEN_RE = /^[a-z][a-z0-9_]{0,31}$/;
+
+export function isValidSfxTag(value) {
+  return SFX_TAG_TOKEN_RE.test(safeString(value).trim().toLowerCase());
+}
+
+/**
+ * 上传音效前的标签勾选候选。
+ *
+ * 纪律：
+ *   * 默认只勾选**未命中**（missing / file_missing / not_audio / unresolved）的标签；
+ *     已命中标签即使列出来也绝不默认勾选，避免一次上传覆盖同镜其它音效；
+ *   * 用户点的是某个具体缺失标签的「上传音效」时，只预选那一个标签（focusTag）。
+ */
+export function buildSfxUploadTagChoices(input = {}) {
+  const raw = input && typeof input === 'object' ? input : {};
+  const items = Array.isArray(raw.items) ? raw.items : [];
+  const tags = [];
+  for (const source of [raw.tags, items.map((item) => item?.tag)]) {
+    if (!Array.isArray(source)) continue;
+    for (const value of source) {
+      const tag = safeString(value).trim();
+      if (tag && !tags.includes(tag)) tags.push(tag);
+    }
+  }
+  const focusTag = safeString(raw.focusTag).trim().toLowerCase();
+  if (focusTag && !tags.includes(focusTag)) tags.unshift(focusTag);
+
+  const byTag = new Map(items.map((item) => [safeString(item?.tag).trim(), item]));
+  const choices = tags.map((tag) => {
+    const item = byTag.get(tag);
+    const resolved = Boolean(item?.resolved);
+    const preselected = focusTag ? tag === focusTag : !resolved;
+    return {
+      tag,
+      resolved,
+      status: safeString(item?.status) || (resolved ? SFX_STATUS.RESOLVED : SFX_STATUS.MISSING),
+      label: safeString(item?.label) || (resolved ? '命中' : '未命中'),
+      preselected,
+    };
+  });
+  return {
+    choices,
+    defaultSelected: choices.filter((choice) => choice.preselected).map((choice) => choice.tag),
+  };
+}
+
+/** 校验并归一化本次上传要绑定的标签；非法标签显式报错，不静默丢弃。 */
+export function validateSfxUploadTags(rawTags = []) {
+  const source = Array.isArray(rawTags) ? rawTags : [rawTags];
+  const tags = [];
+  for (const value of source) {
+    const tag = safeString(value).trim().toLowerCase();
+    if (!tag) continue;
+    if (!isValidSfxTag(tag)) {
+      return {
+        ok: false,
+        tags: [],
+        error: `音效标签「${tag}」格式不正确：只能以小写字母开头，由小写字母、数字或下划线组成（如 rain、door）。`,
+      };
+    }
+    if (!tags.includes(tag)) tags.push(tag);
+  }
+  return { ok: true, tags, error: '' };
+}
+
+/** 行内试听实际使用的音色：手动指定优先，留空时回落到后端实时解析出的本行音色。 */
+export function resolveLinePreviewVoice(line, planRow = null) {
+  const explicit = normalizeVoiceValue(line && typeof line === 'object' ? line.voice : '');
+  return explicit || normalizeVoiceValue(planRow && typeof planRow === 'object' ? planRow.voice : '');
+}
+
+/**
+ * 整段试听文本：用户手写 > 逐行可合成文本拼接。
+ *
+ * 后端 preview_text 只读 ``shot.dialogue``，而纯旁白镜头的 ``dialogue`` 为空；
+ * 前端若不回退拼接逐行文本，放开试听按钮也只会换来 400「没有可配音的台词」。
+ */
+export function resolveShotPreviewText(shot, draftText = '') {
+  const manual = safeString(draftText).trim();
+  if (manual) return manual;
+  return normalizeAudioLines(shot)
+    .filter((line) => line.synthesizable)
+    .map((line) => line.text)
+    .join('；');
+}
+
+export function canPreviewShotVoice(shot, draftText = '') {
+  return Boolean(resolveShotPreviewText(shot, draftText));
 }

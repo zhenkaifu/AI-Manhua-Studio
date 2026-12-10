@@ -222,6 +222,37 @@ export const api = {
   // 项目音效库（asset_type="sfx" 的音频素材，含服务端解析出的 tags[]），
   // 供面板「从音效库添加标签」弹层与逐个试听。
   listSfxAssets: (pid) => req(`/projects/${pid}/sfx-assets`),
+  // 上传音效素材 → POST /projects/{pid}/sfx-assets（multipart：文件字段名 file，
+  // 标签字段名 tags，逗号分隔的小写英文短标签）。
+  //
+  // 为什么放在这里而不是让用户照着 curl 命令手敲：上一轮面板把「去上传音效」
+  // 降级成 `curl -F ... http://localhost:8000/...` 的手册提示（前端硬编码
+  // localhost:8000），既违反「前端不得硬编码地址」，也等于让按钮变成死路。
+  // 现在改为真实上传入口。
+  //
+  // 注意：**绝不手写 Content-Type**。multipart 的 boundary 必须由浏览器根据
+  // FormData 自动生成，手写只会让后端解析失败（返回 422）。
+  uploadSfxAsset: async (pid, file, tags = []) => {
+    const form = new FormData();
+    form.append("file", file);
+    const tagList = (Array.isArray(tags) ? tags : [tags])
+      .map((tag) => String(tag ?? "").trim())
+      .filter(Boolean);
+    form.append("tags", tagList.join(","));
+    const r = await safeFetch(`${API}/projects/${pid}/sfx-assets`, {
+      method: "POST",
+      body: form,
+    });
+    if (!r.ok) {
+      let msg = r.statusText;
+      try {
+        const d = await r.json();
+        msg = typeof d.detail === "string" ? d.detail : JSON.stringify(d.detail);
+      } catch {}
+      throw new Error(msg);
+    }
+    return r.json();
+  },
   // 提交逐行音频行与音效标签 —— **单镜原地更新**。
   //
   // T18 根因修复：后端 PUT /shots/{id}/production 的白名单此前不含 lines / sfx，

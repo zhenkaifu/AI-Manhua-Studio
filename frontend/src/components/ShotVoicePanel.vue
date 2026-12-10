@@ -20,19 +20,27 @@
  *   - 未手动改过声音时请求体传 ``voice: null``，让后端按「角色默认音色」解析
  *     并冻结进任务快照，避免界面显示一个音色、实际生成另一个音色。
  */
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { computed, getCurrentInstance, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { api } from '../services/api';
 // T18：逐行台词/旁白视图模型与音效解析归一化的唯一口径来源（纯函数，见契约测试）。
 import {
+  buildSfxUploadNotice,
+  buildSfxUploadTagChoices,
   buildShotLinesPayload,
   canGenerateLinesVoice,
+  canPreviewShotVoice,
   derivedDialogue,
   lineTypeBadge,
   normalizeAudioLines,
   normalizeLinePlan,
   normalizeLineState,
   normalizeSfxResolution,
+  resolveGuideActionState,
+  resolveGuideListenerAttached,
   resolveLineContext,
+  resolveLinePreviewVoice,
+  resolveShotPreviewText,
+  validateSfxUploadTags,
   voiceLabel,
 } from '@/components/stages/storyboardWorkspace.js';
 
@@ -53,6 +61,16 @@ const props = defineProps({
    */
   showBackToShotButton: { type: Boolean, default: false },
   /**
+   * T18：角色资产页的站内路由（由父级从当前 URL 推导注入）。
+   *
+   * 只用于「去补角色档案」这个**真实链接**——本仓没有统一的 router，路径由
+   * 各页面自己的 hash 决定，因此绝不能在组件里硬编码任何主机地址或端口
+   * （上一轮把手动上传写成带本机端口的调试命令，就是被驳回的根因）。
+   * 父级没传时链接不渲染，按钮转为「如实说明」：降级原因写进行内徽章与生成
+   * 回执，但**不**宣称已冻结进任务快照（后端配音请求并不接收 notes）。
+   */
+  characterEntryHref: { type: String, default: '' },
+  /**
    * T18：逐行台词 / 音效标签编辑所需的上下文。全部给默认值——旧调用方不传时
    * 面板退化为「只读展示 + 显式提示」，绝不静默假装保存成功、也不渲染死按钮。
    */
@@ -72,6 +90,17 @@ const props = defineProps({
    * lines / sfx_tags / line_plan），不再依赖父级把整集分镜一起塞进来。
    */
   episodeId: { type: String, default: '' },
+  /**
+   * T18 复审修复：引导事件「父级已接线」的显式声明。
+   *
+   * 过去可点性完全靠嗅探 `instance.vnode.props` 的 `onGoSfxUpload` 键——父级
+   * 用 `@go-sfx-upload` 直写时能命中，但经 `v-bind` 对象、scoped 插槽传参或
+   * 中间 wrapper 转发时键可能缺失，判定会静默回落（按钮显示与真实行为不符）。
+   * 父级显式传 true/false 时以它为准；不传（null）才退回 vnode 嗅探，
+   * 既有调用方零变化。
+   */
+  goCharactersAttached: { type: Boolean, default: null },
+  goSfxUploadAttached: { type: Boolean, default: null },
 });
 const emit = defineEmits([
   'error',
@@ -84,6 +113,8 @@ const emit = defineEmits([
 ]);
 
 const config = ref(null);
+// 用于判定父级是否真的监听了 go-characters / go-sfx-upload（判定口径见纯函数 resolveGuideActionState）。
+const instance = getCurrentInstance();
 const voices = ref([]);
 const voiceList = ref(null); // { source, degraded, notice, ... }
 const draft = ref({ voice: '', rate: '+0%', pitch: '+0Hz', volume: '+0%', text: '' });
@@ -102,6 +133,16 @@ const busy = ref(false);
 const previewing = ref(false);
 const error = ref('');
 const notice = ref('');
+/**
+ * 音效上传的**独立回执**（T18 复审阻断 Bug 修复）。
+ *
+ * 为什么不能复用上面的 notice：上传成功后要立刻 loadShot(true) 并 emit('refresh')，
+ * 父级刷新 props 与 loadShot / 切镜 watch 都会执行 notice.value = ''，于是刚刚组装好的
+ * 上传回执在真实界面里被下一次渲染悄悄清空——纯函数测试全绿，用户却什么都看不到。
+ * 因此回执独立成一个 ref：只由 uploadSfxFile 写入、只由 onSfxFileChange（重新选文件）
+ * 与切镜 watch 清空，任何「刷新 / 重载」路径都不会重置它。
+ */
+const sfxUploadNotice = ref('');
 const previewUrl = ref('');
 const previewVoice = ref('');
 let previewAudio = null;
@@ -110,6 +151,7 @@ let pollInFlight = false;
 let unmounted = false;
 let shotRequestSeq = 0;
 let timingRequestSeq = 0;
+let sfxRequestSeq = 0;
 
 const STATUS_LABEL = {
   pending: '排队中',
@@ -441,10 +483,18 @@ const shotLines = computed(() =>
   })
 );
 
-/** 逐行音色计划按 source_index 索引，便于在行卡片里显示「实际会用哪个声音」。 */
+/**
+ * 逐行音色计划按 **line.index（0 基）** 索引，便于在行卡片里用
+ * `linePlanBySource.get(line.index)` 取到该行的实际音色/降级原因/实测时长。
+ *
+ * 下标口径：normalizeLinePlan 已把后端 1 基的 `source_index` 折算成 0 基 `index`
+ * （与 normalizeAudioLines 的 line.index 同口径）。此前这里用 `row.sourceIndex`
+ * 作键、模板却用 0 基的 `line.index` 取值，导致第 1 行永远不显示实际音色、
+ * 第 2 行错显第 1 行的音色与实测时长。
+ */
 const linePlanBySource = computed(() => {
   const map = new Map();
-  for (const row of linePlan.value) map.set(row.sourceIndex, row);
+  for (const row of linePlan.value) map.set(row.index, row);
   return map;
 });
 
@@ -463,15 +513,37 @@ const canGenerateLines = computed(() => {
   });
 });
 
+/** 整段试听前置条件：手写文本或任一行可合成台词/旁白（纯旁白镜头同样可试听）。 */
+const canPreviewShot = computed(() => canPreviewShotVoice(shotForLines.value, draft.value.text));
+
+/** 行内实际生效音色：未手动指定时取后端实时解析结果，供试听与下拉占位文案共用。 */
+function effectiveLineVoice(line) {
+  return resolveLinePreviewVoice(line, linePlanBySource.value.get(line.index));
+}
+
 const sfxItems = computed(() => sfxResolution.value.items);
 const sfxTags = computed(() => sfxResolution.value.tags);
-const sfxProblemCount = computed(
-  () =>
-    sfxResolution.value.missingCount +
-    sfxResolution.value.fileMissingCount +
-    sfxResolution.value.notAudioCount +
-    sfxResolution.value.unresolvedCount
-);
+/**
+ * 本镜「待处理」音效计数（单一口径，上传回执与界面徽章共用）。
+ *
+ * 必须取 max(各状态计数之和, 未命中标签数)：后端在顶层计数之外还会给
+ * ``unresolved_count`` 这类**汇总**字段，直接相加会把同一个未命中标签数算两遍
+ * （1 个未命中会在界面与回执里同时显示成 2 个）。
+ * 全部缺失时退回逐项判定，保证非零而不是假绿。
+ */
+const sfxProblemCount = computed(() => {
+  const res = sfxResolution.value;
+  const summed =
+    Number(res.missingCount || 0) +
+    Number(res.fileMissingCount || 0) +
+    Number(res.notAudioCount || 0);
+  const unresolvedTags = Array.isArray(res.degradedItems) ? res.degradedItems.length : 0;
+  const explicit = Number(res.unresolvedCount || 0);
+  const total = Math.max(summed, unresolvedTags, explicit);
+  // 后端完全没给计数时，按逐项 resolved 复核，绝不返回假的 0。
+  if (total === 0) return res.items.filter((item) => !item.resolved).length;
+  return total;
+});
 const sfxAssetTags = computed(() => {
   const tags = [];
   for (const asset of sfxAssets.value) {
@@ -510,18 +582,41 @@ async function loadShotCharacters() {
   }
 }
 
+/**
+ * 重新解析本镜音效命中的结果口径（三态，禁止把「没有镜头」混进「失败」）：
+ *   'ok'        —— 后端真的回了数据，计数可以引用；
+ *   'no-shot'   —— 没有 shotId，压根不该解析：既不是成功也不是失败；
+ *   'failed'    —— 请求失败，sfxResolution 已被清空，计数不再代表真实状态。
+ */
+const SFX_RESOLVE_OK = 'ok';
+const SFX_RESOLVE_NO_SHOT = 'no-shot';
+const SFX_RESOLVE_FAILED = 'failed';
+//: 该次解析已被更新的一次请求取代（结果作废，既不算成功也不算失败）。
+const SFX_RESOLVE_STALE = 'stale';
+
+/**
+ * 重新解析本镜音效命中。返回 'ok' | 'no-shot' | 'failed'——调用方（如上传回执）
+ * 必须据此决定能不能引用计数下结论：失败时 sfxResolution 已清空，据此下结论就是差错。
+ */
 async function loadSfxResolution() {
-  if (!props.shotId) return;
+  if (!props.shotId) return SFX_RESOLVE_NO_SHOT;
+  const seq = ++sfxRequestSeq;
   sfxLoading.value = true;
   try {
     const payload = await api.getShotSfxResolution(props.shotId, effectiveProjectId.value);
+    // 静默重载（切镜 / 上传后的刷新）绝不能被**已经过期**的响应覆盖新状态：
+    // 记录调用序号，只有最后一次发起的解析才有权写结果。
+    if (seq !== sfxRequestSeq) return SFX_RESOLVE_STALE;
     sfxResolution.value = normalizeSfxResolution(payload);
     sfxError.value = '';
+    return SFX_RESOLVE_OK;
   } catch (e) {
+    if (seq !== sfxRequestSeq) return SFX_RESOLVE_STALE;
     sfxResolution.value = normalizeSfxResolution(null);
     sfxError.value = e.message || '音效解析失败';
+    return SFX_RESOLVE_FAILED;
   } finally {
-    sfxLoading.value = false;
+    if (seq === sfxRequestSeq) sfxLoading.value = false;
   }
 }
 
@@ -707,14 +802,15 @@ function releaseLinePreview() {
 }
 
 async function previewLineVoice(line) {
-  if (!line?.voice || !String(line.text || '').trim() || linePreviewingId.value) return;
+  const voice = effectiveLineVoice(line);
+  if (!voice || !String(line?.text || '').trim() || linePreviewingId.value) return;
   // T18 并发修复：请求期间可能已切镜头/再点别的行，回来时必须校验仍是当前镜头，
   // 否则会把上一镜的试听音频塞进当前面板（旧实现无任何守卫）。
   const shotId = props.shotId;
   linePreviewingId.value = line.id;
   try {
     const result = await api.previewVoice(shotId, {
-      voice: line.voice,
+      voice,
       text: String(line.text).trim(),
     });
     if (unmounted || shotId !== props.shotId) {
@@ -733,14 +829,264 @@ async function previewLineVoice(line) {
   }
 }
 
-function goCharacters() {
-  emit('go-characters', { projectId: props.projectId });
-  if (!props.projectId) setPanelError('请先在步骤 2 上方的项目下拉里选择项目，再补角色档案。');
+// =====================================================================
+// T18 · 引导按钮（去补角色档案 / 去上传音效）的真实接线
+// ---------------------------------------------------------------------
+// 上一轮返工根因：可点性在本组件里被判了两次（guideActionAttrs 与模板 :disabled），
+// 而两处分支还各自演化，于是出现「显示可点 → 点下去只弹一段命令行手册」的
+// 静默死按钮，里面还写死了带端口的主机地址。
+//
+// 现在的纪律：
+//   1. 唯一判定口径 = storyboardWorkspace.resolveGuideActionState（纯函数）；
+//      本组件只把它的结果缓存成 guideStates 供 `:disabled` / `title` /
+//      `data-action-*` 共用，模板里不再重复调判定函数，杜绝双份漂移。
+//   2. 音效引导 = **真实上传**。父级有监听就交给父级；父级没监听（当前
+//      StoryboardStage 就是这样）则由面板自己的隐藏 file input 完成上传，
+//      调 api.uploadSfxAsset → 重载音效命中 → 中文回执。
+//   3. 角色引导 = 父级有监听就 emit；没有监听则如实说明「当前页未接角色入口，
+//      请到资产阶段补建」——绝不伪称跳转，也绝不给出本机调试命令。
+//      降级原因通过行内徽章常驻展示；生成回执会如实说明「仅面板提示，
+//      未写入任务快照」（后端配音请求不接收 notes，不能宣称已冻结）。
+// =====================================================================
+/**
+ * 判定父级是否监听了引导事件：显式 props 优先，vnode 嗅探仅作兜底。
+ * 判定逻辑在纯函数 resolveGuideListenerAttached 里，契约测试可直接锁定。
+ */
+function detectListenerAttached(kind) {
+  const explicit = kind === 'go-sfx-upload' ? props.goSfxUploadAttached : props.goCharactersAttached;
+  return resolveGuideListenerAttached({
+    explicit,
+    vnodeProps: instance?.vnode?.props,
+    kind,
+  });
 }
 
-function goSfxUpload() {
-  emit('go-sfx-upload', { projectId: props.projectId, tags: sfxTags.value });
-  if (!props.projectId) setPanelError('请先选择项目，再上传音效。');
+/** kind → {enabled, mode, reason, listenerAttached}（同一份对象驱动所有绑定）。 */
+function resolveGuideAction(kind) {
+  const listenerAttached = detectListenerAttached(kind);
+  return {
+    ...resolveGuideActionState({
+      kind,
+      hasProject: Boolean(String(effectiveProjectId.value || '').trim()),
+      listenerAttached,
+    }),
+    listenerAttached,
+  };
+}
+
+const guideStates = computed(() => ({
+  'go-characters': resolveGuideAction('go-characters'),
+  'go-sfx-upload': resolveGuideAction('go-sfx-upload'),
+}));
+
+/** 模板/单测共用的属性绑定：可点性与 title 都与 guideStates 同源。 */
+function guideActionAttrs(kind) {
+  const state = guideStates.value[kind] || resolveGuideAction(kind);
+  return {
+    'data-action': kind,
+    'data-action-enabled': state.enabled ? 'true' : 'false',
+    'data-action-mode': state.mode,
+    'data-action-listener': state.listenerAttached ? 'true' : 'false',
+    'aria-disabled': state.enabled ? 'false' : 'true',
+    title: state.reason,
+  };
+}
+
+function setPanelNotice(message) {
+  notice.value = String(message || '');
+}
+
+// ------------------------------------------------ 音效上传（真实入口）
+
+const sfxUploadInput = ref(null);
+const sfxUploading = ref(false);
+/** 已选文件、待用户确认标签后再上传：防止把一个音频顺手绑到整镜所有缺失标签上。 */
+const sfxPendingFile = ref(null);
+const sfxUploadFocusTag = ref('');
+const sfxUploadChecked = ref([]);
+const sfxUploadCustomTag = ref('');
+
+/** 清空待确认的上传草稿（切镜 / 取消 / 提交时调用）。 */
+function resetSfxUploadDraft() {
+  sfxPendingFile.value = null;
+  sfxUploadFocusTag.value = '';
+  sfxUploadChecked.value = [];
+  sfxUploadCustomTag.value = '';
+}
+
+/** 触发隐藏 file input 的文件选择框；focusTag 非空表示用户正在为某个具体缺失标签上传。 */
+function openSfxFilePicker(focusTag = '') {
+  if (sfxUploading.value) return;
+  sfxUploadFocusTag.value = String(focusTag || '').trim().toLowerCase();
+  const el = sfxUploadInput.value;
+  if (el && typeof el.click === 'function') el.click();
+}
+
+/**
+ * 写上传回执。**只写不重置**：任何刷新/重载路径都不得清空它。
+ * @param {string} message 已经由纯函数 buildSfxUploadNotice 组装好的文案
+ */
+function setSfxUploadNotice(message) {
+  sfxUploadNotice.value = String(message || '');
+}
+
+/**
+ * 上传音效素材：multipart 交给 api.uploadSfxAsset（不手写 Content-Type）。
+ * 成功后立刻重载音效命中与音效库列表，让 missing 警示就地消失。
+ *
+ * 回执纪律（T18 阻断 Bug 修复）：
+ *   1. 文案只由纯函数 buildSfxUploadNotice 组装，组件不拼接第二份口径；
+ *   2. 「仍有 N 个未命中」只在**重新解析真的成功**后追加——loadSfxResolution
+ *      返回 failed 时计数来自被清空的旧状态，据此下结论就是静默错误状态；
+ *   3. 没有镜头可解析（返回 no-shot）不算刷新失败，回执不得谎称「刷新失败」；
+ *   4. 回执写进**独立**的 sfxUploadNotice，并且放在所有 await 之后：紧随其后的
+ *      loadShot(true) / emit('refresh') 会清空 notice，若复用 notice 就等于让下一次
+ *      渲染把刚组装好的回执静默丢弃（纯函数测试全绿、界面上却什么都没有）。
+ *
+ * 打标纪律：只绑定调用方显式确认的 `tags`（默认空数组），绝不把整镜 sfxTags 塞给单个文件。
+ */
+async function uploadSfxFile(file, tags = []) {
+  const projectId = String(effectiveProjectId.value || '').trim();
+  if (!projectId) {
+    setPanelError('请先选择项目，再上传音效。');
+    return;
+  }
+  if (!file || typeof file !== 'object') return;
+  if (sfxUploading.value) return;
+  const checked = validateSfxUploadTags(tags);
+  if (!checked.ok) {
+    setPanelError(checked.error);
+    return;
+  }
+  sfxUploading.value = true;
+  error.value = '';
+  notice.value = '';
+  setSfxUploadNotice('');
+  try {
+    const asset = await api.uploadSfxAsset(projectId, file, checked.tags);
+    const resolved = await loadSfxResolution();
+    // 逐项判断，而不是 Boolean(...)：'no-shot' / 'failed' 都是字符串真值，
+    // 只写 !!resolved 会把「解析失败」渲染成「已全部命中」。
+    const refreshFailed = resolved === SFX_RESOLVE_FAILED;
+    const countReliable = resolved === SFX_RESOLVE_OK;
+    // 先记录上传结果（此刻 sfxProblemCount 仍是本次真实解析后的值）。
+    const problems = countReliable ? sfxProblemCount.value : null;
+    resetSfxUploadDraft();
+    await loadShot(true);
+    if (sfxPickerOpen.value) loadSfxAssets();
+    // emit 可能让父级改 props 触发 watch 与重载，回执必须在这之后再写，
+    // 否则会被随后的重置点清空。写的是独立 ref，不再受 notice 重置影响。
+    emit('refresh');
+    setSfxUploadNotice(
+      buildSfxUploadNotice({
+        fileName: asset?.filename || asset?.name || file.name || '音频文件',
+        tags: Array.isArray(asset?.tags) ? asset.tags : [],
+        problemCount: problems,
+        refreshFailed,
+        // 无镜头可解析是中立状态：不能宣称「已全部命中」，也不能谎报刷新失败。
+        unresolved: resolved === SFX_RESOLVE_NO_SHOT,
+      }),
+    );
+  } catch (e) {
+    setPanelError(e.message || '音效上传失败');
+  } finally {
+    sfxUploading.value = false;
+  }
+}
+
+function onSfxFileChange(event) {
+  const input = event?.target;
+  const file = input?.files?.[0] || null;
+  // 立刻清空 input，否则同一个文件第二次选择不会触发 change（静默无反应）。
+  if (input) input.value = '';
+  if (!file) return;
+  // 重新选文件即开启新一轮上传：旧回执在此清空（由用户显式动作驱动，不是刷新）。
+  setSfxUploadNotice('');
+  error.value = '';
+  const selection = buildSfxUploadTagChoices({
+    items: sfxItems.value,
+    tags: sfxTags.value,
+    focusTag: sfxUploadFocusTag.value,
+  });
+  if (selection.choices.length > 0) {
+    // 镜头已有标签时必须先让用户确认「这个文件代表哪个标签」，
+    // 默认只勾选未命中标签（或用户点选的那一个），已命中标签绝不自动带上。
+    sfxPendingFile.value = file;
+    sfxUploadChecked.value = [...selection.defaultSelected];
+    sfxUploadCustomTag.value = '';
+    return;
+  }
+  // 镜头本身没有任何音效标签：直接作为无标签素材入项目音效库。
+  uploadSfxFile(file, []);
+}
+
+function confirmSfxUpload() {
+  const file = sfxPendingFile.value;
+  if (!file || sfxUploading.value) return;
+  const extra = String(sfxUploadCustomTag.value || '').trim();
+  const checked = validateSfxUploadTags([...sfxUploadChecked.value, ...(extra ? [extra] : [])]);
+  if (!checked.ok) {
+    setPanelError(checked.error);
+    return;
+  }
+  uploadSfxFile(file, checked.tags);
+}
+
+function cancelSfxUpload() {
+  if (sfxUploading.value) return;
+  resetSfxUploadDraft();
+}
+
+// ------------------------------------------------ 生成前冻结的显式降级说明
+
+/**
+ * 本次生成的「显式降级」清单（说话人缺角色档案）。
+ *
+ * 用途仅限面板内提示：行内降级徽章 + 生成回执。后端 VoiceGenerateRequest
+ * 不接收 notes，因此**不得**把这份清单说成「已冻结进任务快照」。
+ *
+ * 当前只有一条：说话人缺角色档案（本页也没有角色入口可跳）。
+ */
+function collectLineDegradations() {
+  const missing = shotLines.value.filter((line) => line.characterMissing);
+  if (!missing.length) return [];
+  const names = [...new Set(missing.map((line) => line.character || '（未命名说话人）'))];
+  const state = guideStates.value['go-characters'];
+  return [
+    `说话人 ${names.join('、')} 缺少角色档案：本镜该行将回落到${
+      state.listenerAttached ? '角色资产页补齐后的音色' : '全局/旁白默认音色'
+    }${state.listenerAttached ? '' : '（当前页未接角色入口，需到资产阶段补建）'}。`,
+  ];
+}
+
+function goCharacters() {
+  const state = guideStates.value['go-characters'];
+  if (!state.enabled) {
+    setPanelError(state.reason || '请先选择项目，再补角色档案。');
+    return;
+  }
+  emit('go-characters', { projectId: effectiveProjectId.value });
+  if (state.mode === 'hint') {
+    // 没有真实入口就如实说明补建路径；不承诺「冻结进快照」（后端不接收 notes）。
+    setPanelNotice(
+      '当前页未接角色入口，请到资产阶段为本项目补建同名角色档案（名字需与台词里的说话人完全一致）并指定音色；补完回到本面板重新生成。',
+    );
+  }
+}
+
+function goSfxUpload(focusTag = '') {
+  const state = guideStates.value['go-sfx-upload'];
+  if (!state.enabled) {
+    setPanelError(state.reason || '请先选择项目，再上传音效。');
+    return;
+  }
+  const tag = typeof focusTag === 'string' ? focusTag.trim().toLowerCase() : '';
+  if (state.mode === 'emit') {
+    emit('go-sfx-upload', { projectId: effectiveProjectId.value, tags: sfxTags.value, focusTag: tag });
+    return;
+  }
+  // 父级没有上传入口 → 用面板内真实的上传通道，而不是把用户引到不存在的页面。
+  openSfxFilePicker(tag);
 }
 
 watch(
@@ -860,23 +1206,31 @@ function payload() {
     const resolved = shot.recommended_voice || shot.character_default_voice || '';
     if (shown === resolved) voice = null;
   }
-  return {
+  const body = {
     voice,
     rate: draft.value.rate || null,
     pitch: draft.value.pitch || null,
     volume: draft.value.volume || null,
     text: text || null,
   };
+  // 不发送 degradations/notes：后端 VoiceGenerateRequest 只声明
+  // text/voice/rate/pitch/volume，FastAPI 会**静默忽略**未声明字段。
+  // 上一版把降级说明塞进 body.notes，界面上却宣称「已冻结进任务快照」——
+  // 请求被丢弃而文案照旧宣称成功，属于虚假承诺。降级说明改为在
+  // generate() 的回执里如实标注「仅面板提示，未写入任务快照」。
+  return body;
 }
 
 async function preview() {
-  if (!props.shotId) return;
+  const text = resolveShotPreviewText(shotForLines.value, draft.value.text);
+  if (!props.shotId || !text) return;
   previewing.value = true;
   error.value = '';
   notice.value = '';
   releasePreview();
   try {
-    const result = await api.previewVoice(props.shotId, payload());
+    // 纯旁白镜头 dialogue 为空：回退传逐行拼接文本，避免后端 preview_text 只读 dialogue 报 400。
+    const result = await api.previewVoice(props.shotId, { ...payload(), text });
     previewUrl.value = result.url;
     previewVoice.value = result.voice;
     notice.value = `试听已生成（${result.voice || '默认声音'}），不使用分镜版本号，也不会写入历史。`;
@@ -901,10 +1255,17 @@ async function generate({ regenerate = false } = {}) {
   syncPreview.value = null;
   try {
     const fn = regenerate ? api.regenerateVoice : api.generateVoice;
-    const job = await fn(props.shotId, payload());
-    notice.value = regenerate
+    const body = payload();
+    const job = await fn(props.shotId, body);
+    const degradations = collectLineDegradations();
+    if (degradations.length) {
+      // 措辞纪律：后端目前不接收 notes，这里只能说「本次生成含 N 条降级说明」，
+      // 绝不宣称「已冻结进任务快照 / 交付物」。
+      notice.value = `本次生成含 ${degradations.length} 条降级说明（说话人无角色档案等），仅面板提示，未写入任务快照：${degradations.join('；')}。`;
+    }
+    notice.value += (notice.value ? ' ' : '') + (regenerate
       ? `已提交新版本配音任务（${job.voice || '默认声音'}），历史版本会完整保留。`
-      : `已提交配音任务（${job.voice || '默认声音'}），正在后台合成。`;
+      : `已提交配音任务（${job.voice || '默认声音'}），正在后台合成。`);
     await loadShot(true);
     emit('refresh');
   } catch (e) {
@@ -1032,11 +1393,21 @@ function dismissSyncPreview() {
   syncPreview.value = null;
 }
 
-/** 一次性刷新配音版本与实测时长，并作废可能已过期的同步预览。 */
+/** 一次性刷新配音版本、实测时长与音效命中（外部上传音效后必须能就地看到结果）。 */
 async function refreshAll() {
   syncPreview.value = null;
-  await Promise.all([loadShot(), loadTiming()]);
+  await Promise.all([loadShot(), loadTiming(), loadSfxResolution()]);
 }
+
+/**
+ * 刷新按钮的禁用条件：**正在刷新**也算不可用。
+ *
+ * 为什么不能只绑 loading/timingLoading：面板挂载前或有镜头但尚未发起请求时
+ * 三者都是 false，按钮可点却无事可做——那正是「死按钮」的定义。
+ */
+const refreshDisabled = computed(
+  () => loading.value || timingLoading.value || sfxLoading.value || !props.shotId
+);
 
 watch(
   () => props.shotId,
@@ -1052,8 +1423,26 @@ watch(
     draft.value.text = '';
     notice.value = '';
     error.value = '';
+    // T18 返工③：切换镜头必须**先清空**上一镜的音效命中结果再重载。
+    // 只加 refreshAll() 而不管这个 watch 时，切镜后会残留上一镜的 sfxItems /
+    // missing 计数 / 试听播放态 —— 明明新镜头没有音效，界面却在喊「2 个待处理」，
+    // 甚至把上一镜的 audio 元素挂在新镜头上（点了播别人的音效）。
+    sfxResolution.value = normalizeSfxResolution(null);
+    sfxError.value = '';
+    sfxAudioError.value = '';
+    // 上传回执只属于「刚才那一镜」：切镜时必须清空，否则会挂在新镜头上误导用户。
+    // 注意它**只能**在这里（镜头真的变了）与重新选文件时清空，刷新/重载路径一律不动，
+    // 否则上传成功后的 loadShot / emit('refresh') 会把回执静默丢弃。
+    setSfxUploadNotice('');
+    resetSfxUploadDraft();
+    playingSfxTag.value = '';
+    sfxPickerOpen.value = false;
+    sfxAssets.value = [];
+    sfxAssetsError.value = '';
+    releaseLinePreview();
     loadShot();
     loadTiming();
+    loadSfxResolution();
   }
 );
 
@@ -1186,8 +1575,8 @@ onBeforeUnmount(() => {
     <p v-if="voiceList?.degraded" class="voice-warn">
       {{ voiceList.notice }}（当前展示的是内置中文声音清单，非实时结果）
     </p>
-    <p v-if="!hasDialogue" class="voice-warn">
-      该镜头还没有台词，请先在「分镜制作」里填写对白。
+    <p v-if="!canGenerateLines" class="voice-warn">
+      该镜头还没有可配音的台词或旁白，请先在「分镜制作」里填写对白或旁白。
       <template v-if="showBackToShotButton">
         <button class="btn ghost small voice-warn-action" @click="emit('edit-shot', props.shotId)">
           编辑该镜分镜
@@ -1429,7 +1818,27 @@ onBeforeUnmount(() => {
             <option value="narration">旁白 / 内心独白</option>
           </select>
           <span v-if="line.characterMissing" class="vl-badge warn">降级：说话人无角色档案</span>
-          <button v-if="line.characterMissing" class="btn ghost small" @click="goCharacters">去补角色档案</button>
+          <!--
+            「去补角色档案」必须是**真实入口**：父级注入站内路由时渲染真正的链接，
+            父级监听了事件时由父级跳转，两者都没有时按钮降级为「就地说明补建路径」
+            （降级原因由行内徽章常驻展示，不宣称已冻结进任务快照），绝不伪称跳转
+            （也不给本机调试命令）。
+          -->
+          <a
+            v-if="line.characterMissing && characterEntryHref"
+            class="btn ghost small"
+            :href="characterEntryHref"
+            v-bind="guideActionAttrs('go-characters')"
+            title="前往资产阶段补建该说话人的角色档案"
+            @click="goCharacters"
+          >去补角色档案</a>
+          <button
+            v-else-if="line.characterMissing"
+            class="btn ghost small"
+            v-bind="guideActionAttrs('go-characters')"
+            :disabled="!guideStates['go-characters'].enabled"
+            @click="goCharacters"
+          >去补角色档案</button>
         </div>
 
         <textarea
@@ -1450,21 +1859,31 @@ onBeforeUnmount(() => {
               :disabled="!canEditLines"
               @change="onLineVoice(line.id, $event.target.value)"
             >
-              <option value="">未指定（跟随角色默认音色）</option>
+              <option value="">
+                {{
+                  linePlanBySource.get(line.index)?.voice
+                    ? `跟随默认（${linePlanBySource.get(line.index).voice}）`
+                    : line.type === 'narration' && !line.character
+                      ? '未指定（跟随旁白/全局默认）'
+                      : '未指定（跟随角色默认音色）'
+                }}
+              </option>
               <option v-for="v in voiceSelectOptions" :key="v.id" :value="v.id">{{ v.name }}</option>
             </select>
           </label>
           <button
             class="btn ghost small"
-            :disabled="!line.voice || !line.synthesizable || linePreviewingId === line.id || !!activeJob"
+            :disabled="!effectiveLineVoice(line) || !line.synthesizable || linePreviewingId === line.id || !!activeJob"
             :title="
-              !line.voice
-                ? '请先为该行选择音色'
+              !effectiveLineVoice(line)
+                ? '该行暂无可试听的音色'
                 : !line.synthesizable
                   ? '空行无法试听'
                   : activeJob
                     ? '配音任务进行中，暂不能试听'
-                    : '试听本行音色'
+                    : line.voice
+                      ? '试听本行指定音色'
+                      : '试听当前生效的默认音色（不修改本行设置）'
             "
             @click="previewLineVoice(line)"
           >
@@ -1525,6 +1944,17 @@ onBeforeUnmount(() => {
 
       <p v-if="sfxError" class="error">音效解析失败：{{ sfxError }}</p>
 
+      <!--
+        上传回执（独立 ref）：上传成功后的 loadShot / emit('refresh') 会清空 notice，
+        放在这里并绑定 sfxUploadNotice，保证刷新过程不会把结果静默吞掉。
+      -->
+      <p v-if="sfxUploadNotice" class="voice-notice" data-role="sfx-upload-notice">
+        <span>{{ sfxUploadNotice }}</span>
+        <button class="btn ghost small vl-notice-dismiss" @click="setSfxUploadNotice('')">
+          知道了
+        </button>
+      </p>
+
       <ul v-if="sfxTags.length" class="vs-chips">
         <li v-for="item in sfxItems" :key="item.tag" class="vs-chip" :class="item.resolved ? 'ok' : 'warn'">
           <span class="vs-tag">{{ item.tag }}</span>
@@ -1534,7 +1964,14 @@ onBeforeUnmount(() => {
             class="btn ghost small"
             @click="toggleSfxPlay(item)"
           >{{ playingSfxTag === item.tag ? '停止' : '试听' }}</button>
-          <span v-else class="vl-hint" :title="item.message || ''">未命中</span>
+          <button
+            v-else
+            class="btn ghost small"
+            v-bind="guideActionAttrs('go-sfx-upload')"
+            :disabled="!guideStates['go-sfx-upload'].enabled || sfxUploading"
+            :title="item.message ? `${item.message}；点击上传该标签对应的音效` : `上传「${item.tag}」对应的音效`"
+            @click="goSfxUpload(item.tag)"
+          >{{ sfxUploading && sfxUploadFocusTag === item.tag ? '上传中…' : '上传音效' }}</button>
           <button
             class="btn ghost small"
             :disabled="!canEditLines || !!linesBusy"
@@ -1549,7 +1986,12 @@ onBeforeUnmount(() => {
         <span v-for="item in sfxResolution.degradedItems" :key="`d-${item.tag}`" class="vs-degraded">
           {{ item.tag }}（{{ item.message || item.label }}）
         </span>
-        <button class="btn ghost small" @click="goSfxUpload">去上传音效</button>
+        <button
+          class="btn ghost small"
+          v-bind="guideActionAttrs('go-sfx-upload')"
+          :disabled="!guideStates['go-sfx-upload'].enabled || sfxUploading"
+          @click="goSfxUpload"
+        >{{ sfxUploading ? '上传中…' : '去上传音效' }}</button>
       </p>
 
       <audio
@@ -1563,6 +2005,57 @@ onBeforeUnmount(() => {
         @error="onSfxAudioError(item)"
       ></audio>
       <p v-if="sfxAudioError" class="error">{{ sfxAudioError }}</p>
+
+      <!--
+        T18 真实上传入口：未命中标签时点「去上传音效」直接选文件上传，
+        不再把用户领到一段命令行手册（更不能硬编码本机地址与端口）。
+        accept 只放音频，上传成功即重载音效命中与音效库列表。
+      -->
+      <input
+        ref="sfxUploadInput"
+        class="vs-file"
+        type="file"
+        accept="audio/*"
+        data-role="sfx-upload"
+        aria-label="上传音效文件到项目音效库"
+        @change="onSfxFileChange"
+      />
+
+      <!--
+        上传前标签确认：一个音频文件只绑定它真实代表的标签，默认只勾选未命中项，
+        绝不把整镜标签顺手塞给单个文件（否则雨声会同时顶掉雷声/关门声并显示假命中）。
+      -->
+      <div v-if="sfxPendingFile" class="vs-upload-confirm" data-role="sfx-upload-confirm">
+        <div class="vs-upload-head">
+          <strong>确认该音效对应的标签</strong>
+          <span class="vl-hint">文件：{{ sfxPendingFile.name }}</span>
+        </div>
+        <p class="vl-hint">
+          已默认勾选本镜未命中的标签；请只勾选这个音频真实代表的音效（已命中的其它标签不会自动绑定）。
+        </p>
+        <div class="vs-upload-options">
+          <label v-for="tag in sfxTags" :key="`up-${tag}`" class="vs-upload-option">
+            <input v-model="sfxUploadChecked" type="checkbox" :value="tag" :disabled="sfxUploading" />
+            <span>{{ tag }}</span>
+          </label>
+          <label class="vs-upload-custom">
+            <span>补充英文标签（可选）</span>
+            <input
+              v-model="sfxUploadCustomTag"
+              type="text"
+              placeholder="如 rain、door"
+              maxlength="32"
+              :disabled="sfxUploading"
+            />
+          </label>
+        </div>
+        <div class="vs-upload-actions">
+          <button class="btn primary small" :disabled="sfxUploading" @click="confirmSfxUpload">
+            {{ sfxUploading ? '上传中…' : '确认上传' }}
+          </button>
+          <button class="btn ghost small" :disabled="sfxUploading" @click="cancelSfxUpload">取消</button>
+        </div>
+      </div>
 
       <div class="vs-actions">
         <button
@@ -1599,23 +2092,34 @@ onBeforeUnmount(() => {
         </template>
         <p v-else class="vl-hint">
           项目音效库里还没有带标签的音效。
-          <button class="btn ghost small" @click="goSfxUpload">去上传音效</button>
+          <button
+            class="btn ghost small"
+            v-bind="guideActionAttrs('go-sfx-upload')"
+            :disabled="!guideStates['go-sfx-upload'].enabled || sfxUploading"
+            @click="goSfxUpload"
+          >{{ sfxUploading ? '上传中…' : '去上传音效' }}</button>
         </p>
       </div>
     </div>
 
     <div class="voice-actions">
-      <button class="btn secondary" :disabled="previewing || busy || !hasDialogue" @click="preview">
+      <button
+        class="btn secondary"
+        :disabled="previewing || busy || !canPreviewShot"
+        :title="!canPreviewShot ? '请先填写台词、旁白或在上方输入试听文本' : '试听整段台词/旁白（不产生版本）'"
+        @click="preview"
+      >
         {{ previewing ? '试听合成中…' : '试听' }}
       </button>
       <button
         class="btn secondary"
-        :disabled="busy || !hasDialogue || !!activeJob || !versions.length"
+        :disabled="busy || !canGenerateLines || !!activeJob || !versions.length"
+        :title="!canGenerateLines ? '该镜没有可配音的台词或旁白' : activeJob ? '该镜已有配音任务进行中' : '按当前冻结的台词行新增一个配音版本'"
         @click="generate({ regenerate: true })"
       >
         重新生成（新增版本）
       </button>
-      <button class="btn ghost" :disabled="loading || timingLoading" @click="refreshAll">
+      <button class="btn ghost" :disabled="refreshDisabled" @click="refreshAll">
         刷新状态
       </button>
       <span class="voice-hint">
@@ -1762,6 +2266,10 @@ onBeforeUnmount(() => {
 .voice-warn{background:#fff7e8;border:1px solid #eed9ac;color:#8a5a12;padding:10px 12px;border-radius:8px;font-size:12px;margin:14px 0 0}
 .voice-warn-action{margin-left:8px;vertical-align:middle}
 .voice-notice{background:#edf8f2;color:#236a47;padding:10px 12px;border-radius:8px;font-size:12px}
+/* 上传回执：正文可换行、关闭按钮不挤压文案（小屏不溢出） */
+.voice-sfx .voice-notice{display:flex;align-items:flex-start;gap:10px;margin:10px 0 0;word-break:break-word}
+.voice-sfx .voice-notice>span{flex:1;min-width:0;line-height:1.5}
+.voice-sfx .vl-notice-dismiss{flex:0 0 auto;white-space:nowrap}
 .voice-preview{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-top:12px;padding:12px;background:var(--page);border-radius:9px}
 .voice-preview>div{display:flex;flex-direction:column;gap:3px;font-size:12px}
 .voice-preview span{font-size:11px;color:var(--text-tertiary)}
@@ -1813,6 +2321,17 @@ onBeforeUnmount(() => {
 .vs-state{color:var(--text-tertiary)}
 .vs-degraded{margin-right:6px}
 .vs-actions{display:flex;gap:7px;flex-wrap:wrap}
+/* 上传入口是隐藏的 file input：由「去上传音效」按钮触发，不占视觉空间。 */
+.vs-file{display:none}
 .vs-picker{border-top:1px dashed var(--border);padding-top:9px;display:flex;flex-direction:column;gap:7px}
 .vs-picker-tags{display:flex;flex-wrap:wrap;gap:6px}
+.vs-upload-confirm{border:1px solid var(--border);border-radius:9px;background:var(--surface);padding:11px 12px;display:flex;flex-direction:column;gap:8px}
+.vs-upload-head{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap;font-size:12px}
+.vs-upload-head .vl-hint{word-break:break-all}
+.vs-upload-confirm p{margin:0}
+.vs-upload-options{display:flex;align-items:center;gap:8px 14px;flex-wrap:wrap}
+.vs-upload-option{display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--text);cursor:pointer}
+.vs-upload-custom{display:flex;align-items:center;gap:7px;flex-wrap:wrap;font-size:11px;color:var(--text-secondary)}
+.vs-upload-custom input{border:1px solid var(--border);border-radius:7px;padding:5px 8px;font-size:11px;background:var(--page);color:var(--text);min-width:140px;flex:1}
+.vs-upload-actions{display:flex;gap:8px;flex-wrap:wrap}
 </style>

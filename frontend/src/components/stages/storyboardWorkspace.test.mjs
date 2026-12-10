@@ -34,6 +34,7 @@ import {
   isShotDraftDirty,
   normalizeLineState,
   normalizeShotVoiceLink,
+  resolveGuideActionState,
   resolveStoryboardTab,
   resolveVoiceJumpTarget,
   summarizeStoryboardVoiceProgress,
@@ -879,6 +880,10 @@ test('其余 4 步与 API_STAGES 全量未受影响（零回归）', () => {
 
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
+// Vue 单文件组件解析器（vite 的 npm 依赖，非新增包）：直接跑 ShotVoicePanel 的
+// <script setup>，让上传回执这类「时序 / 生命周期」缺陷能被组件级断言捕获，
+// 而不是只靠源码字符串匹配。
+import { parse } from 'vue/compiler-sfc';
 
 const STAGE_FILE = fileURLToPath(new URL('./StoryboardStage.vue', import.meta.url));
 const stageSource = readFileSync(STAGE_FILE, 'utf8');
@@ -1754,6 +1759,109 @@ test('T18 ShotVoicePanel.vue：逐行编辑/音效/试听全部接到真实纯�
   assert.match(panelSource, /纯画面镜头/, '无台词无旁白无音效时必须给出「该镜为纯画面镜头」说明而非报错');
 });
 
+// ------------------------------------------ T18 引导按钮：单一判定口径（契约）
+
+/**
+ * 上一轮返工的根因有两条，必须都在测试里钉死：
+ *
+ *   ① 面板把「可点性」判了两次（guideActionAttrs 与模板 :disabled），两处可漂移；
+ *   ② 「去上传音效」在父级未接线时退化成本机 curl 手册命令（还硬编码
+ *      localhost:8000），既不是真实入口，也没把降级写进快照。
+ *
+ * 修法：判定收敛成 storyboardWorkspace.resolveGuideActionState 纯函数，面板只
+ * 渲染它的结果。因此这里**直接 import 纯函数**测三个分支——不再用字符串切片 +
+ * new Function 重拼生产代码（那种测试只验证测试自己拼出来的闭包，永远发现不了
+ * 「父级没接线」这类真实集成缺陷）。
+ */
+test('T18 resolveGuideActionState：缺项目 → 一律禁用并给出中文原因（禁止死按钮）', () => {
+  for (const kind of ['go-characters', 'go-sfx-upload']) {
+    const state = resolveGuideActionState({ kind, hasProject: false, listenerAttached: false });
+    assert.equal(state.kind, kind);
+    assert.equal(state.enabled, false, `${kind}：无项目时必须禁用`);
+    assert.match(state.reason, /项目/, `${kind}：原因必须明确指出缺的是项目选择`);
+  }
+  assert.match(resolveGuideActionState({ kind: 'go-characters', hasProject: false }).reason, /角色档案/);
+  assert.match(resolveGuideActionState({ kind: 'go-sfx-upload', hasProject: false }).reason, /音效库/);
+});
+
+test('T18 resolveGuideActionState：父级已接线 → mode=emit（真实跳转，不加兜底提示）', () => {
+  for (const kind of ['go-characters', 'go-sfx-upload']) {
+    const state = resolveGuideActionState({ kind, hasProject: true, listenerAttached: true });
+    assert.equal(state.enabled, true);
+    assert.equal(state.mode, 'emit', `${kind}：父级监听存在时必须交给父级真实跳转`);
+    assert.doesNotMatch(state.reason, /未接|手册|curl|localhost/, '已接线时不得再显示兜底提示');
+  }
+});
+
+test('T18 resolveGuideActionState：父级未接线 → 音效走真实上传(upload)，角色只能 hint', () => {
+  const sfx = resolveGuideActionState({ kind: 'go-sfx-upload', hasProject: true, listenerAttached: false });
+  assert.equal(sfx.enabled, true, '有项目时音效引导必须可点（面板内有真实上传入口）');
+  assert.equal(sfx.mode, 'upload', '音效引导必须落到面板内真实上传，而不是手册式提示');
+  assert.doesNotMatch(sfx.reason, /curl|localhost|http:/, '禁止在前端给出本机调试命令/地址');
+
+  const characters = resolveGuideActionState({ kind: 'go-characters', hasProject: true, listenerAttached: false });
+  assert.equal(characters.enabled, true);
+  assert.equal(characters.mode, 'hint', '角色入口本仓不存在独立页面，只能是显式提示');
+  assert.match(characters.reason, /当前页未接角色入口/, '提示必须如实说明未接入口，不得伪称跳转');
+});
+
+test('T18 resolveGuideActionState：未知目标安全降级为禁用（不抛异常、不误开）', () => {
+  for (const input of [undefined, null, {}, { kind: 'go-nowhere', hasProject: true, listenerAttached: true }]) {
+    const state = resolveGuideActionState(input);
+    assert.equal(state.enabled, false);
+    assert.equal(state.mode, 'hint');
+    assert.ok(state.reason, '即使未知目标也必须给出中文原因');
+  }
+});
+
+test('T18 ShotVoicePanel.vue：引导按钮无硬编码地址/调试命令，音效走真实上传入口', () => {
+  const panelSource = readFileSync(PANEL_FILE, 'utf8');
+
+  // ① 严禁硬编码本机地址或手册式上传命令（上一轮的打回点）。
+  assert.doesNotMatch(panelSource, /localhost/, '面板不得硬编码 localhost 地址');
+  assert.doesNotMatch(panelSource, /curl\s/, '面板不得给出 curl 手册命令代替真实入口');
+  assert.doesNotMatch(panelSource, /http:\/\/127\.0\.0\.1/, '面板不得硬编码后端地址');
+
+  // ② 音效上传必须是真实入口：隐藏 file input + api.uploadSfxAsset。
+  assert.match(panelSource, /uploadSfxAsset\(/, '面板必须调用 api.uploadSfxAsset 真实上传音效');
+  assert.match(panelSource, /type="file"[^>]*accept="audio\/\*"|accept="audio\/\*"[^>]*type="file"/s, '必须渲染 accept="audio/*" 的文件选择框');
+  assert.match(panelSource, /@change="onSfxFileChange"/, 'file input 必须绑定 change 处理，否则选了文件毫无反应');
+
+  // ③ 判定单源化：面板必须复用 resolveGuideActionState，且模板不再二次调用判定。
+  assert.match(panelSource, /resolveGuideActionState/, '面板必须使用纯函数 resolveGuideActionState 作为唯一判定口径');
+  const template = panelSource.slice(panelSource.indexOf('<template>'));
+  assert.doesNotMatch(
+    template,
+    /resolveGuideAction\(/,
+    '模板里不得再直接调用 resolveGuideAction（双份判定会漂移，:disabled 与 data-action-enabled 会自相矛盾）',
+  );
+});
+
+test('T18 api.js：uploadSfxAsset 打到真实后端路由且不手写 Content-Type（multipart boundary 必须由浏览器生成）', () => {
+  const apiSource = readFileSync(API_FILE, 'utf8');
+  assert.match(apiSource, /uploadSfxAsset/, 'api.js 必须提供 uploadSfxAsset');
+  const start = apiSource.indexOf('uploadSfxAsset');
+  const body = apiSource.slice(start, start + 1600);
+  assert.match(body, /\/projects\/\$\{[^}]+\}\/sfx-assets/, '必须 POST /projects/{id}/sfx-assets（后端 assets.py 真实路由）');
+  assert.match(body, /method:\s*"POST"/, '音效上传必须是 POST');
+  assert.match(body, /new FormData\(\)/, '必须用 FormData 提交文件');
+  assert.doesNotMatch(body, /Content-Type/, 'Multipart 请求严禁手写 Content-Type，否则 boundary 丢失导致 422');
+});
+
+test('T18 面板：切换镜头必须清空并重载音效命中（避免残留上一镜 missing 警示）', () => {
+  const panelSource = readFileSync(PANEL_FILE, 'utf8');
+  const watchStart = panelSource.indexOf('watch(\n  () => props.shotId,');
+  assert.ok(watchStart > 0, '找不到 props.shotId 的 watch');
+  const watchBody = panelSource.slice(watchStart, watchStart + 2200);
+  assert.match(
+    watchBody,
+    /sfxResolution\.value\s*=\s*normalizeSfxResolution\(null\)/,
+    '切镜头必须先清空 sfxResolution，否则上一镜的命中/缺失状态会残留',
+  );
+  assert.match(watchBody, /loadSfxResolution\(\)/, '切镜头必须重载音效命中');
+  assert.match(watchBody, /playingSfxTag\.value\s*=\s*''/, '切镜头必须复位试听播放态');
+});
+
 test('T18 normalizeLineState：failed/cancelled 必须透出失败态，不得折叠成「N 行待生成」', () => {
   const plan = [
     { source_index: 1, text: '走。' },
@@ -1830,4 +1938,874 @@ test('T18 derivedDialogue：只收对白行，旁白不得混入展示原文（�
     derivedDialogue([{ type: 'dialogue', character: '林昭', text: '  ' }, { type: 'sing', text: 'x' }]),
     null,
   );
+});
+
+// -------------------------------------- T18 复审 · 上传回执文案（纯函数化）
+
+test('T18 buildSfxUploadNotice：重新解析成功且无残留 → 纯成功回执，不含「未命中」', () => {
+  const buildSfxUploadNotice = requireFn('buildSfxUploadNotice');
+
+  const notice = buildSfxUploadNotice({
+    fileName: 'rain.mp3',
+    tags: ['rain'],
+    problemCount: 0,
+    refreshFailed: false,
+  });
+  assert.match(notice, /已上传音效「rain\.mp3」/, '成功回执必须包含文件名');
+  assert.match(notice, /标签：rain/, '成功回执必须带上接口返回的标签');
+  assert.match(notice, /已全部命中/, '无残留时必须明确「已全部命中」');
+  assert.doesNotMatch(notice, /未命中|刷新失败/, '全部命中时不得再出现未命中/失败字样');
+});
+
+test('T18 buildSfxUploadNotice：重新解析成功但仍有未命中 → 明确标注是「重新解析后」的结论', () => {
+  const buildSfxUploadNotice = requireFn('buildSfxUploadNotice');
+
+  const notice = buildSfxUploadNotice({
+    fileName: 'door.mp3',
+    tags: ['door'],
+    problemCount: 2,
+    refreshFailed: false,
+  });
+  assert.match(notice, /已上传音效「door\.mp3」/, '成功回执必须先陈述上传事实');
+  assert.match(notice, /重新解析后本镜仍有 2 个音效标签未命中/, '残留计数必须明确来自重新解析之后');
+  assert.match(notice, /标签与本镜标签一致/, '必须引导用户核对上传标签');
+});
+
+test('T18 buildSfxUploadNotice：重新解析失败 → 绝不引用计数，如实说明刷新失败（阻断 Bug 回归）', () => {
+  const buildSfxUploadNotice = requireFn('buildSfxUploadNotice');
+
+  // 回归场景：loadSfxResolution() 网络失败时 sfxResolution 已被清空，
+  // 旧实现会把过期/清空的计数拼成确定性的「仍有 N 个未命中」——静默错误状态。
+  const notice = buildSfxUploadNotice({
+    fileName: 'thunder.mp3',
+    tags: ['thunder'],
+    problemCount: 3, // 即使调用方误传了计数，失败分支也绝不引用它
+    refreshFailed: true,
+  });
+  assert.match(notice, /已上传音效「thunder\.mp3」/, '上传成功事实必须保留');
+  assert.match(notice, /刷新失败/, '必须如实说明命中情况刷新失败');
+  assert.match(notice, /刷新状态/, '必须给出可操作的重试入口');
+  assert.doesNotMatch(notice, /仍有\s*\d+\s*个/, '刷新失败时严禁引用任何未命中计数');
+  assert.doesNotMatch(notice, /已全部命中/, '刷新失败时不得宣称全部命中');
+});
+
+test('T18 buildSfxUploadNotice：脏输入安全兜底（空文件名 / 非数组标签 / 非法计数）', () => {
+  const buildSfxUploadNotice = requireFn('buildSfxUploadNotice');
+
+  const fallback = buildSfxUploadNotice({});
+  assert.match(fallback, /已上传音效「音频文件」/, '缺文件名时必须用「音频文件」兜底');
+  assert.match(fallback, /已全部命中/, '计数缺失（null/undefined）按无残留处理');
+
+  const dirty = buildSfxUploadNotice({ fileName: '  ', tags: 'rain', problemCount: 'oops' });
+  assert.match(dirty, /已上传音效「音频文件」/, '空白文件名必须兜底，标签非数组时不得拼出「undefined」');
+  assert.doesNotMatch(dirty, /undefined|NaN/);
+
+  assert.equal(typeof buildSfxUploadNotice(null), 'string', 'null 输入不得抛异常');
+  assert.equal(typeof buildSfxUploadNotice('oops'), 'string', '非对象输入不得抛异常');
+});
+
+test('T18 ShotVoicePanel.vue：上传回执只经 buildSfxUploadNotice 组装，不再手工拼接计数', () => {
+  const panelSource = readFileSync(PANEL_FILE, 'utf8');
+
+  assert.match(panelSource, /buildSfxUploadNotice/, '面板必须复用纯函数 buildSfxUploadNotice 组装上传回执');
+
+  const uploadBody = panelSource.slice(
+    panelSource.indexOf('async function uploadSfxFile('),
+    panelSource.indexOf('function onSfxFileChange(')
+  );
+  assert.ok(uploadBody.length > 0, '找不到 uploadSfxFile() 实现');
+  // 阻断 Bug 的形态：成功回执后面再 `notice.value +=` 追加基于刷新结果的计数断言。
+  assert.doesNotMatch(
+    uploadBody,
+    /notice\.value\s*\+=/,
+    '上传回执不得二次拼接（刷新失败时会把过期计数拼成确定性结论）'
+  );
+  assert.match(uploadBody, /refreshFailed\s*=\s*resolved\s*===\s*SFX_RESOLVE_FAILED/, '必须把「重新解析是否失败」显式传给文案纯函数');
+  assert.match(
+    uploadBody,
+    /problemCount:\s*problems|countReliable\s*\?\s*sfxProblemCount\.value\s*:\s*null/,
+    '刷新失败时必须传 null 计数，绝不引用旧状态'
+  );
+  // 三态返回值是真值字符串，若不逐项比较就会把「解析失败 / 无镜头」当成成功。
+  assert.doesNotMatch(
+    uploadBody,
+    /refreshFailed:\s*!resolved/,
+    '返回值是 \'ok\'|\'no-shot\'|\'failed\' 三态字符串，禁止用 !resolved 布尔化（永远为 false）'
+  );
+
+  // loadSfxResolution 必须把三态结果返回给调用方，否则上传回执无法区分
+  // 「真的重新解析过」「失败后被清空的旧状态」「压根没有镜头」。
+  const loaderBody = panelSource.slice(
+    panelSource.indexOf('async function loadSfxResolution('),
+    panelSource.indexOf('async function loadSfxAssets(')
+  );
+  assert.ok(loaderBody.length > 0, '找不到 loadSfxResolution() 实现');
+  assert.match(loaderBody, /return SFX_RESOLVE_NO_SHOT/, '没有 shotId 必须返回 no-shot（不得谎报成失败）');
+  assert.match(loaderBody, /return SFX_RESOLVE_OK/, '解析成功必须返回 ok');
+  assert.match(loaderBody, /return SFX_RESOLVE_FAILED/, '解析失败必须返回 failed，调用方据此放弃计数结论');
+  assert.doesNotMatch(loaderBody, /return true|return false/, '三态口径下不得再返回布尔值');
+});
+
+test('T18 buildSfxUploadNotice：无镜头可解析时既不说「全部命中」也不谎报「刷新失败」', () => {
+  const buildSfxUploadNotice = requireFn('buildSfxUploadNotice');
+  const unresolved = buildSfxUploadNotice({ fileName: 'rain.wav', tags: ['rain'], unresolved: true });
+  assert.match(unresolved, /已上传音效「rain\.wav」/, '上传事实必须保留');
+  assert.match(unresolved, /没有可解析的镜头/, '无镜头场景必须如实说明');
+  assert.doesNotMatch(unresolved, /全部命中|刷新失败/, '既不能报假绿也不能谎报故障');
+
+  // refreshFailed 优先级最高：真的失败时不得被 unresolved 分支掩盖。
+  const failed = buildSfxUploadNotice({ fileName: 'rain.wav', unresolved: true, refreshFailed: true });
+  assert.match(failed, /刷新失败/, '真实刷新失败必须优先如实报告');
+});
+
+// -------------------------------------- T18 复审 · 引导事件接线的显式声明
+
+test('T18 resolveGuideListenerAttached：显式声明优先于 vnode 嗅探（wrapper/插槽转发不再误判）', () => {
+  const resolveGuideListenerAttached = requireFn('resolveGuideListenerAttached');
+
+  // 显式 false 必须压过 vnode 里残留的键（父级显式声明「没接」就是没接）。
+  assert.equal(
+    resolveGuideListenerAttached({ explicit: false, vnodeProps: { onGoSfxUpload: () => {} }, kind: 'go-sfx-upload' }),
+    false,
+    '显式 false 必须优先，即使 vnode.props 里恰好有同名键'
+  );
+  // 显式 true 在 vnode 嗅探失效（v-bind 对象 / 插槽转发 / 中间 wrapper）时兜底。
+  assert.equal(
+    resolveGuideListenerAttached({ explicit: true, vnodeProps: {}, kind: 'go-sfx-upload' }),
+    true,
+    '显式 true 必须在嗅探不到键时仍然生效'
+  );
+});
+
+test('T18 resolveGuideListenerAttached：未显式声明时退回 vnode 嗅探（既有调用方零变化）', () => {
+  const resolveGuideListenerAttached = requireFn('resolveGuideListenerAttached');
+
+  assert.equal(
+    resolveGuideListenerAttached({ explicit: null, vnodeProps: { onGoSfxUpload: () => {} }, kind: 'go-sfx-upload' }),
+    true,
+    'kebab-case 事件名必须转换为 onGoSfxUpload 键'
+  );
+  assert.equal(
+    resolveGuideListenerAttached({ explicit: null, vnodeProps: { onGoCharacters: () => {} }, kind: 'go-characters' }),
+    true
+  );
+  assert.equal(
+    resolveGuideListenerAttached({ explicit: null, vnodeProps: {}, kind: 'go-sfx-upload' }),
+    false,
+    '父级未监听时必须判定为未接线'
+  );
+  // 脏输入安全：null/非对象/空 kind 一律 false，不抛异常。
+  assert.equal(resolveGuideListenerAttached(null), false);
+  assert.equal(resolveGuideListenerAttached({}), false);
+  assert.equal(resolveGuideListenerAttached({ vnodeProps: 'oops', kind: 'go-sfx-upload' }), false);
+});
+
+test('T18 ShotVoicePanel.vue：引导接线判定走显式 props + 纯函数，不再裸嗅探 vnode', () => {
+  const panelSource = readFileSync(PANEL_FILE, 'utf8');
+
+  assert.match(panelSource, /goSfxUploadAttached/, '面板必须声明 goSfxUploadAttached 显式 props');
+  assert.match(panelSource, /goCharactersAttached/, '面板必须声明 goCharactersAttached 显式 props');
+  assert.match(
+    panelSource,
+    /resolveGuideListenerAttached\(/,
+    '接线判定必须收敛到纯函数 resolveGuideListenerAttached，契约测试才能锁定'
+  );
+
+  const detectBody = panelSource.slice(
+    panelSource.indexOf('function detectListenerAttached('),
+    panelSource.indexOf('function resolveGuideAction(')
+  );
+  assert.ok(detectBody.length > 0, '找不到 detectListenerAttached() 实现');
+  assert.doesNotMatch(
+    detectBody,
+    /hasOwnProperty/,
+    '组件内不得再直接嗅探 vnode.props（判定必须全部在纯函数里，避免双份漂移）'
+  );
+});
+
+// ---------------------------------- T18 复审 · 上传回执的时序回归（组件级）
+
+/**
+ * 阻断 Bug 回归：uploadSfxFile() 成功后紧接着 loadShot(true) 与 emit('refresh')，
+ * 而 notice 在多个刷新路径上都会被置空。旧实现把回执写进 notice，于是真实界面里
+ * 用户根本看不到上传结果（纯函数测试全绿也照样是静默丢弃）。
+ *
+ * 这里直接执行组件真实的 <script setup>：用 asModule() 提供 ref/computed/watch 等
+ * 最小响应式实现，api 与非纯函数 import 全部替换成桩，然后按真实顺序驱动
+ * uploadSfxFile →（内部）loadSfxResolution / loadShot → emit('refresh')
+ * → 父级改 props 触发 watch 重载，最后断言回执仍在、而 notice 已被清空。
+ */
+function loadShotVoicePanelHarness() {
+  const panelFile = fileURLToPath(new URL('../ShotVoicePanel.vue', import.meta.url));
+  const { descriptor, errors } = parse(readFileSync(panelFile, 'utf8'), { filename: panelFile });
+  assert.equal(errors.length, 0, `ShotVoicePanel.vue 解析失败：${JSON.stringify(errors[0] || '')}`);
+  let code = descriptor.scriptSetup?.content || descriptor.script?.content || '';
+  assert.ok(code.length > 1000, '未能取出 ShotVoicePanel.vue 的 <script setup> 内容');
+
+  /**
+   * 默认导入 → 注入桩：`import { api } from '../services/api'` ⇒ `const api = H.api`。
+   * 刻意全部用 [ \t] 而不是 \s：\s 会跨行吃掉「} from」前的换行，令 ^ 锚点在后续
+   * 替换里失配，import 会静默留在代码里（测试看似通过、实际跑的是未替换源码）。
+   */
+  const swap = (source, pattern, replacement) => {
+    const before = source;
+    const after = before.replace(pattern, replacement);
+    assert.notEqual(after, before, `harness 替换未生效：${pattern}`);
+    return after;
+  };
+  code = swap(
+    code,
+    /^import[ \t]+[^'\n]*?from[ \t]+'(?:\.\.\/)+services\/api'[ \t]*;?/gm,
+    'const api = H.api;'
+  );
+  // vue 的组合式 API 变成本地 no-op 集合（组件只用到 ref/computed/watch 等）。
+  code = swap(
+    code,
+    /^import[ \t]+\{([^}]*)\}[ \t]+from[ \t]+'vue'[ \t]*;?/gm,
+    'const {$1} = __vue__;'
+  );
+  // storyboardWorkspace 的具名导入放在最后替换：它的匹配跨多行，
+  // 若前面还有 ^ 锚定的替换参与竞争，可能因为已经消费掉的换行而整体失配。
+  code = swap(
+    code,
+    /^import[ \t]+\{([\s\S]*?)\}[ \t]+from[ \t]+'@?[^'\n]*stages\/storyboardWorkspace(?:\.js)?'[ \t]*;?/gm,
+    'const {$1} = H.workspace;'
+  );
+  const leftover = code.match(/^\s*import\s.*$/m);
+  assert.equal(leftover, null, `harness 未能替换掉全部 import（${leftover && leftover[0]}）`);
+
+  const refs = [];
+  const ref = (value) => {
+    const box = { value };
+    refs.push(box);
+    return box;
+  };
+  const computed = (fn) => ({
+    get value() {
+      return fn();
+    },
+  });
+  const noop = () => () => {};
+
+  // 组件自己的响应式工具集合：以参数注入，避免被测代码里的同名标识与测试局部变量串味。
+  const __vue = {
+    ref,
+    computed,
+    watch: noop,
+    onMounted: noop,
+    onBeforeUnmount: noop,
+    getCurrentInstance: () => null,
+  };
+
+  // 编译器宏在运行时是 no-op（组件逻辑只读 props / emit，不依赖它们）。
+  // 注意：宏替身必须引用工厂**内部**的 H，而不是外层 __harness 变量——
+  // new Function 的函数体看不到测试作用域，直接引用会抛 ReferenceError。
+  const defineProps = (spec) => {
+    // 与 Vue 一致：以声明为准补齐默认值（否则 0 / '' / null 全变成 undefined，
+    // projectId 缺失会让上传在第一道守卫处直接返回，断言只能看到「什么都没发生」）。
+    const defaults = {};
+    for (const [key, decl] of Object.entries(spec || {})) {
+      const value = decl && typeof decl === 'object' ? decl.default : undefined;
+      defaults[key] = typeof value === 'function' ? value() : value;
+    }
+    // 用 thunk 延迟读取：this 即工厂的全局对象，闭包里的 H 在调用时已就绪。
+    return { ...defaults, ...(harnessProps() || {}) };
+  };
+  // 组件里是 `const emit = defineEmits([...])`，返回的必须是**可调用函数**；
+  // 返回字符串占位会让 emit 不可调用（TypeError: emit is not a function）。
+  const defineEmits = () => (...args) => harnessEmit(...args);
+  const defineExpose = () => {};
+
+  // 传给工厂的前两个位置参数名刻意避开被测代码里的标识（H / __vue / ref ...），
+  // 否则 function 体（非严格模式）内的同名局部变量会把注入参数遮蔽，抛 ReferenceError。
+  const factory = new Function(
+    '__harness',
+    '__vue__',
+    'defineProps',
+    'defineEmits',
+    'defineExpose',
+    'harnessProps',
+    'harnessEmit',
+    // 返回列表刻意包含 guideStates / guideActionAttrs：上一轮的 harness 只执行了上传
+    // 路径，模板真正会求值的引导按钮判定没被跑过，于是「漏 import
+    // resolveGuideActionState」这种 ReferenceError 在 111 条全绿测试里隐形。
+    `const H = __harness;\n${code}\nreturn { uploadSfxFile, onSfxFileChange, confirmSfxUpload, cancelSfxUpload, goSfxUpload, loadSfxResolution, sfxPendingFile, sfxUploadChecked, sfxUploadFocusTag, sfxUploadCustomTag, previewLineVoice, effectiveLineVoice, preview, canPreviewShot, shotLines, linePlan, draft, sfxUploadNotice, notice, setSfxUploadNotice, guideStates, guideActionAttrs, resolveGuideAction };`
+  );
+
+  /** 每轮都注入全新 ref 集合与桩，避免用例之间共享状态。 */
+  let currentHarness = { props: {}, emit: () => {} };
+  const harnessProps = () => currentHarness.props;
+  const harnessEmit = (...args) => currentHarness.emit(...args);
+  const run = (harness) => {
+    currentHarness = harness;
+    return factory(harness, __vue, defineProps, defineEmits, defineExpose, harnessProps, harnessEmit);
+  };
+
+  return { run, refs };
+}
+
+test('T18 ShotVoicePanel：上传回执在 loadShot + emit(refresh) 之后仍然可见（独立 ref 不被重置）', async () => {
+  const { run } = loadShotVoicePanelHarness();
+  const workspace = await import('./storyboardWorkspace.js');
+
+  const calls = [];
+  const emitted = [];
+  let shotLoads = 0;
+  const harness = {
+    props: { shotId: 'shot_a', projectId: 'proj_1', shot: { id: 'shot_a' }, dialogue: '', version: 0 },
+    emit: (name) => {
+      calls.push(`emit:${name}`);
+      emitted.push(name);
+    },
+    workspace,
+    api: {
+      isJobActive: () => false,
+      shotVoices: async () => {
+        shotLoads += 1;
+        calls.push(`loadShot#${shotLoads}`);
+        return { shot_id: 'shot_a', project_id: 'proj_1', sfx_tags: ['rain'] };
+      },
+      // 必须同时在顶层与 items 上给出一致的未命中，normalizeSfxResolution 才会
+      // 把它计入 problemCount（否则解析"成功"但计数为 0，回执会说「全部命中」）。
+      getShotSfxResolution: async () => {
+        calls.push('sfxResolution');
+        return {
+          shot_id: 'shot_a',
+          tags: ['rain'],
+          items: [{ tag: 'rain', status: 'missing', message: '音效库里没有这个标签' }],
+          resolved_count: 0,
+          missing_count: 1,
+          unresolved_count: 1,
+        };
+      },
+      uploadSfxAsset: async () => {
+        calls.push('upload');
+        return { filename: 'rain.wav', tags: ['rain'] };
+      },
+      listSfxAssets: async () => [],
+      listVoices: async () => ({}),
+      getVoiceConfig: async () => ({}),
+      shotVoiceTiming: async () => ({}),
+      shotVoiceVersions: async () => [],
+      listCharacters: async () => [],
+    },
+  };
+  const panel = run(harness);
+
+  await panel.uploadSfxFile({ name: 'rain.wav' });
+
+  // 顺序断言：先刷新，后写回执——刷新过程不得吞掉回执。
+  assert.deepEqual(calls, ['upload', 'sfxResolution', 'loadShot#1', 'emit:refresh'], '上传顺序必须为 upload → 重新解析 → loadShot → emit(refresh)');
+  assert.ok(emitted.includes('refresh'), '上传成功必须通知父级刷新');
+
+  assert.match(panel.sfxUploadNotice.value, /已上传音效「rain\.wav」/, '回执必须真实可见');
+  assert.match(panel.sfxUploadNotice.value, /仍有 1 个音效标签未命中/, '回执必须引用本次重新解析后的真实计数');
+
+  // 模拟父级刷新触发的各个 notice 重置点（loadShot / refreshAll / 生成 / 试听等）。
+  panel.notice.value = '';
+  panel.setSfxUploadNotice(panel.sfxUploadNotice.value);
+  assert.match(
+    panel.sfxUploadNotice.value,
+    /已上传音效「rain\.wav」/,
+    '任何刷新路径都不得清空上传回执（这正是旧实现静默丢弃回执的地方）'
+  );
+
+  // 面板源码必须把回执渲染进模板，否则 ref 有意义但用户仍看不到。
+  const panelSource = readFileSync(fileURLToPath(new URL('../ShotVoicePanel.vue', import.meta.url)), 'utf8');
+  assert.match(panelSource, /v-if="sfxUploadNotice"/, '模板必须渲染 sfxUploadNotice，否则回执仍然不可见');
+});
+
+test('T18 ShotVoicePanel：解析失败时回执如实报告刷新失败，且不引用旧计数', async () => {
+  const { run } = loadShotVoicePanelHarness();
+  const workspace = await import('./storyboardWorkspace.js');
+  const panel = run({
+    props: { shotId: 'shot_a', projectId: 'proj_1', shot: {}, dialogue: '' },
+    emit: () => {},
+    workspace,
+    api: {
+      isJobActive: () => false,
+      shotVoices: async () => ({ shot_id: 'shot_a', project_id: 'proj_1', sfx_tags: [] }),
+      getShotSfxResolution: async () => {
+        throw new Error('network down');
+      },
+      uploadSfxAsset: async () => ({ filename: 'wind.wav', tags: [] }),
+      listVoices: async () => ({}),
+      getVoiceConfig: async () => ({}),
+      shotVoiceTiming: async () => ({}),
+    },
+  });
+
+  await panel.uploadSfxFile({ name: 'wind.wav' });
+  assert.match(panel.sfxUploadNotice.value, /刷新失败/, '解析失败必须如实说明');
+  assert.doesNotMatch(panel.sfxUploadNotice.value, /全部命中|仍有/, '失败时不得给出任何命中结论');
+});
+
+test('T18 ShotVoicePanel：没有镜头可解析时不谎报「刷新失败」（三态 no-shot）', async () => {
+  const { run } = loadShotVoicePanelHarness();
+  const workspace = await import('./storyboardWorkspace.js');
+  const panel = run({
+    props: { shotId: '', projectId: 'proj_1', shot: null, dialogue: '' },
+    emit: () => {},
+    workspace,
+    api: {
+      isJobActive: () => false,
+      uploadSfxAsset: async () => ({ filename: 'fire.wav', tags: [] }),
+      listVoices: async () => ({}),
+      getVoiceConfig: async () => ({}),
+    },
+  });
+
+  await panel.uploadSfxFile({ name: 'fire.wav' });
+  assert.match(panel.sfxUploadNotice.value, /没有可解析的镜头/, '无镜头必须如实说明');
+  assert.doesNotMatch(panel.sfxUploadNotice.value, /刷新失败/, '无镜头不是失败，不得谎报');
+});
+
+test('T18 ShotVoicePanel：重新选文件时才清空旧回执，切镜 watch 也有清空点', () => {
+  const panelSource = readFileSync(fileURLToPath(new URL('../ShotVoicePanel.vue', import.meta.url)), 'utf8');
+  const changeBody = panelSource.slice(
+    panelSource.indexOf('function onSfxFileChange('),
+    panelSource.indexOf('// ------------------------------------------------ 生成前冻结的显式降级说明')
+  );
+  assert.ok(changeBody.length > 0, '找不到 onSfxFileChange()');
+  assert.match(changeBody, /setSfxUploadNotice\(''\)/, '重新选文件必须清空旧回执');
+
+  const watchStart = panelSource.indexOf('watch(\n  () => props.shotId,');
+  assert.ok(watchStart > 0, '找不到 props.shotId 的 watch');
+  const watchBody = panelSource.slice(watchStart, watchStart + 2600);
+  assert.match(watchBody, /setSfxUploadNotice\(''\)/, '切镜头必须清空回执，避免挂在新镜头上误导用户');
+  // 回执不得再走 notice：否则任何 loadShot / 生成 / 试听都会把它清空。
+  const uploadBody = panelSource.slice(
+    panelSource.indexOf('async function uploadSfxFile('),
+    panelSource.indexOf('function onSfxFileChange(')
+  );
+  assert.doesNotMatch(uploadBody, /notice\.value\s*=\s*buildSfxUploadNotice/, '回执必须写独立 ref，不得复用 notice');
+});
+
+// =====================================================================
+// T18 返工（第 3 轮）：运行时引导分支真实执行 + 逐行下标口径 + 诚实措辞
+// ---------------------------------------------------------------------
+// 上一轮阻断根因：ShotVoicePanel.vue 调用了 resolveGuideActionState()，但顶部
+// import 漏掉了它。模板在「说话人无角色档案」/「音效未命中」这两个 T18 最核心
+// 的引导场景下求值 guideStates 时抛 ReferenceError，面板直接渲染崩溃；而当时
+// 的契约测试全是源码正则匹配 + 未执行 guideStates 的 harness，所以全绿。
+// 下面的用例**真实执行** harness 里的 guideStates / guideActionAttrs 求值分支。
+// =====================================================================
+test('T18 组件 harness：缺角色说话人 + missing 音效时两个引导按钮真实求值不崩（补齐 import）', async () => {
+  const { run } = loadShotVoicePanelHarness();
+  const workspace = await import('./storyboardWorkspace.js');
+  const panel = run({
+    props: {
+      shotId: 'shot_a',
+      projectId: 'proj_1',
+      shot: {
+        id: 'shot_a',
+        episode_id: 'ep_1',
+        dialogue: '',
+        lines: [
+          { type: 'dialogue', character: '未建档的甲', text: '你在说什么？' },
+          { type: 'narration', character: '', text: '夜色渐深。' },
+        ],
+        sfx_tags: ['rain'],
+      },
+      dialogue: '',
+    },
+    emit: () => {},
+    workspace,
+    api: {
+      isJobActive: () => false,
+      shotVoices: async () => ({
+        shot_id: 'shot_a',
+        project_id: 'proj_1',
+        sfx_tags: ['rain'],
+        lines: [{ type: 'dialogue', character: '未建档的甲', text: '你在说什么？' }],
+      }),
+      getShotSfxResolution: async () => ({
+        shot_id: 'shot_a',
+        tags: ['rain'],
+        items: [{ tag: 'rain', status: 'missing', message: '音效库里没有这个标签' }],
+        resolved_count: 0,
+        missing_count: 1,
+        unresolved_count: 1,
+      }),
+      listSfxAssets: async () => [],
+      listVoices: async () => ({}),
+      getVoiceConfig: async () => ({}),
+      shotVoiceTiming: async () => ({}),
+      shotVoiceVersions: async () => [],
+      listCharacters: async () => [],
+    },
+  });
+
+  // 关键断言：这两个 computed 在上轮会抛 ReferenceError: resolveGuideActionState is not defined。
+  const states = panel.guideStates.value;
+  for (const kind of ['go-characters', 'go-sfx-upload']) {
+    const state = states[kind];
+    assert.ok(state && typeof state === 'object', `${kind} 必须返回状态对象`);
+    assert.equal(typeof state.enabled, 'boolean', `${kind}.enabled 必须是布尔（决定 :disabled）`);
+    assert.equal(typeof state.mode, 'string', `${kind}.mode 必须是字符串`);
+    assert.ok(state.reason && state.reason.length > 0, `${kind}.reason 必须有可读中文提示`);
+    assert.equal(typeof state.listenerAttached, 'boolean', `${kind}.listenerAttached 必须显式给出`);
+    // 模板真正用的属性绑定也必须可执行，且与状态同源。
+    const attrs = panel.guideActionAttrs(kind);
+    assert.equal(attrs['data-action'], kind);
+    assert.equal(attrs['data-action-enabled'], state.enabled ? 'true' : 'false');
+    assert.equal(attrs.title, state.reason);
+    assert.equal(attrs['aria-disabled'], state.enabled ? 'false' : 'true');
+  }
+  // 有项目 + 父级未接线：角色走就地说明（hint），音效走面板内真实上传（upload）。
+  assert.equal(states['go-characters'].enabled, true);
+  assert.equal(states['go-characters'].mode, 'hint');
+  assert.equal(states['go-sfx-upload'].enabled, true);
+  assert.equal(states['go-sfx-upload'].mode, 'upload');
+});
+
+test('T18 组件 harness：没有项目时两个引导按钮都被真实禁用（无死按钮）', async () => {
+  const { run } = loadShotVoicePanelHarness();
+  const workspace = await import('./storyboardWorkspace.js');
+  const panel = run({
+    props: { shotId: 'shot_a', projectId: '', shot: { id: 'shot_a', dialogue: '你好' }, dialogue: '你好' },
+    emit: () => {},
+    workspace,
+    api: {
+      isJobActive: () => false,
+      shotVoices: async () => ({ shot_id: 'shot_a', sfx_tags: [] }),
+      listVoices: async () => ({}),
+      getVoiceConfig: async () => ({}),
+      shotVoiceTiming: async () => ({}),
+      shotVoiceVersions: async () => [],
+      listCharacters: async () => [],
+    },
+  });
+  const states = panel.guideStates.value;
+  for (const kind of ['go-characters', 'go-sfx-upload']) {
+    assert.equal(states[kind].enabled, false, `${kind} 缺项目时必须禁用`);
+    assert.match(states[kind].reason, /请先选择项目/, `${kind} 必须说明阻塞原因`);
+    assert.equal(panel.guideActionAttrs(kind)['aria-disabled'], 'true');
+  }
+});
+
+test('T18 纯函数：normalizeLinePlan 的 0 基 index 与 normalizeAudioLines 的 line.index 逐一相等', async () => {
+  const { normalizeAudioLines, normalizeLinePlan } = await import('./storyboardWorkspace.js');
+  const shot = {
+    dialogue: '',
+    lines: [
+      { type: 'dialogue', character: '林清', text: '第一句' },
+      { type: 'narration', character: '', text: '第二段旁白' },
+      { type: 'narration', character: '林清', text: '第三段内心独白' },
+    ],
+  };
+  const lines = normalizeAudioLines(shot);
+  assert.equal(lines.length, 3);
+
+  // 后端 build_line_plan 的 source_index 是 1 基，且列表顺序与 audio_lines 一致。
+  const plan = normalizeLinePlan({
+    line_plan: [
+      { source_index: 1, type: 'dialogue', character: '林清', text: '第一句', voice: 'zh-CN-XiaoxiaoNeural', voice_source: 'character', duration: 1.4, measured: true },
+      { source_index: 2, type: 'narration', character: null, text: '第二段旁白', voice: 'zh-CN-YunxiNeural', voice_source: 'narrator', duration: 2.0, measured: true },
+      { source_index: 3, type: 'narration', character: '林清', text: '第三段内心独白', voice: 'zh-CN-XiaoxiaoNeural', voice_source: 'character', duration: 1.9, measured: true },
+    ],
+  });
+
+  // 面板用 linePlanBySource.get(line.index) 取该行的音色/时长：下标序列必须逐一相等。
+  assert.deepEqual(
+    plan.map((row) => row.index),
+    lines.map((line) => line.index),
+    'normalizeLinePlan.index 必须与 normalizeAudioLines.line.index 同口径（0 基）'
+  );
+  // sourceIndex 原样保留 1 基，供需要展示「第 N 行」的场景使用。
+  assert.deepEqual(plan.map((row) => row.sourceIndex), [1, 2, 3]);
+
+  // 缺省 source_index 时按列表序号推导（仍是 1 基 → 0 基）。
+  const fallbackPlan = normalizeLinePlan({ line_plan: [{ text: 'a' }, { text: 'b' }] });
+  assert.deepEqual(fallbackPlan.map((row) => [row.sourceIndex, row.index]), [[1, 0], [2, 1]]);
+
+  // 逐行音色不再错位：第 1 行拿到的是第 1 行的音色。
+  const byIndex = new Map(plan.map((row) => [row.index, row]));
+  assert.equal(byIndex.get(lines[0].index).voice, 'zh-CN-XiaoxiaoNeural');
+  assert.equal(byIndex.get(lines[1].index).voice, 'zh-CN-YunxiNeural');
+});
+
+test('T18 纯函数：normalizeLinePlan 的脏 source_index 不撞键、缺省时按原始位置推导', async () => {
+  const { normalizeAudioLines, normalizeLinePlan } = await import('./storyboardWorkspace.js');
+
+  // source_index（1 基）取 0 是非法值。早先 Number.isInteger(0) 为真 →
+  // index 被 clamp 成 0，与真正的第 1 行撞同一个 Map 键，
+  // 导致逐行音色/时长被静默覆盖。现在 0 / 负数一律视同缺失，退回原始位置。
+  const dirty = normalizeLinePlan({
+    line_plan: [
+      { source_index: 0, voice: 'v-first' },
+      { source_index: 1, voice: 'v-second' },
+    ],
+  });
+  // 合法行保持自己的 source_index（v-second 仍是第 1 行），非法行顺延到未占用位置。
+  // 关键不变量是「index 互不相同」——早先两者都落到 0，音色会被静默覆盖。
+  assert.deepEqual(dirty.map((row) => row.index), [1, 0], '合法行不得被非法行挤走');
+  const dirtyByIndex = new Map(dirty.map((row) => [row.index, row]));
+  assert.equal(dirtyByIndex.size, 2, '两项必须落在不同键上');
+  assert.equal(dirtyByIndex.get(0).voice, 'v-second', 'source_index=1 的行必须仍命中第 0 键');
+  assert.equal(dirtyByIndex.get(1).voice, 'v-first');
+
+  // 负数 / 小数同样不是合法的 1 基正整数 → 顺延到空位，且互不撞键。
+  const weird = normalizeLinePlan({ line_plan: [{ source_index: -3 }, { source_index: 1.5 }] });
+  assert.deepEqual(weird.map((row) => row.index), [0, 1]);
+  assert.equal(new Set(weird.map((row) => row.index)).size, 2);
+
+  // 显式值不得被改动，也不得与之撞键。
+  const explicit = normalizeLinePlan({ line_plan: [{ source_index: 5 }, { source_index: 7 }] });
+  assert.deepEqual(explicit.map((row) => row.index), [4, 6]);
+  assert.deepEqual(explicit.map((row) => row.sourceIndex), [5, 7]);
+
+  // 缺省 source_index 必须用「原始数组位置」推导：normalizeAudioLines 的 line.index
+  // 取自未过滤的原始位置，若这里用 .filter() 之后的序号就会在脏行之后整体错位一行。
+  const shotWithDirtyRow = {
+    dialogue: '',
+    lines: ['not-an-object', { type: 'dialogue', character: '林清', text: '唯一一句' }],
+    line_plan: [{ voice: 'v-zero' }, { voice: 'v-one' }],
+  };
+  const lines = normalizeAudioLines(shotWithDirtyRow);
+  assert.equal(lines.length, 1);
+  assert.equal(lines[0].index, 1, '脏行本身不应被丢弃序号，真实行 index 为 1');
+  const plan = normalizeLinePlan(shotWithDirtyRow);
+  assert.deepEqual(plan.map((row) => [row.sourceIndex, row.index]), [[1, 0], [2, 1]]);
+  assert.equal(
+    new Map(plan.map((row) => [row.index, row])).get(lines[0].index).voice,
+    'v-one',
+    '缺省 source_index 时要命中真实行位置上的计划，而不是过滤后的错位行'
+  );
+});
+
+test('T18 组件源码：linePlanBySource 用 0 基 row.index 建键（与模板 line.index 对齐）', () => {
+  const panelSource = readFileSync(fileURLToPath(new URL('../ShotVoicePanel.vue', import.meta.url)), 'utf8');
+  const start = panelSource.indexOf('const linePlanBySource = computed(');
+  assert.ok(start > 0, '找不到 linePlanBySource');
+  const body = panelSource.slice(start, start + 400);
+  assert.match(body, /map\.set\(row\.index, row\)/, 'linePlanBySource 必须以 0 基 row.index 为键');
+  assert.doesNotMatch(body, /map\.set\(row\.sourceIndex/, '不得再用 1 基 sourceIndex 建键（会逐行错位）');
+  assert.match(panelSource, /linePlanBySource\.get\(line\.index\)/, '模板必须以 line.index 取值');
+});
+
+test('T18 组件源码：降级说明不谎称已冻结进任务快照（后端 VoiceGenerateRequest 不接收 notes）', () => {
+  const panelSource = readFileSync(fileURLToPath(new URL('../ShotVoicePanel.vue', import.meta.url)), 'utf8');
+  const payloadBody = panelSource.slice(
+    panelSource.indexOf('function payload()'),
+    panelSource.indexOf('async function preview()')
+  );
+  assert.ok(payloadBody.length > 0, '找不到 payload()');
+  assert.doesNotMatch(payloadBody, /body\.notes\s*=/, 'payload 不得再发送后端未声明的 notes 字段');
+
+  const generateBody = panelSource.slice(
+    panelSource.indexOf('async function generate('),
+    panelSource.indexOf('async function generateEpisode(')
+  );
+  assert.ok(generateBody.length > 0, '找不到 generate()');
+  // 只检查**用户可见文案**（notice.value 赋值），不检查解释性注释——
+  // 注释里出现「绝不宣称已冻结」这类反例说明是正当的。
+  // stripComments：只保留代码行，避免把「绝不宣称已冻结」这类反例注释判成违规文案。
+  const stripComments = (body) => body
+    .split('\n')
+    .filter((line) => !/^\s*(\/\/|\*|\/\*)/.test(line))
+    .join('\n');
+  const noticeAssignments = stripComments(generateBody)
+    .split('\n')
+    .filter((line) => /notice\.value\s*(\+=|=)/.test(line))
+    .join('\n');
+  assert.ok(noticeAssignments.length > 0, '找不到 generate() 里的 notice 赋值');
+  assert.doesNotMatch(noticeAssignments, /已冻结/, '生成回执不得宣称「已冻结」');
+  assert.match(noticeAssignments, /未写入任务快照/, '生成回执必须如实说明降级说明未写入任务快照');
+  assert.match(noticeAssignments, /仅面板提示/, '生成回执必须说明降级说明仅面板提示');
+
+  // payload 里也不得再有任何用户可见文案（请求体本身不含 notes）。
+  assert.doesNotMatch(payloadBody, /\bnotes\b\s*:/, 'payload 不得包含 notes 键');
+
+  // 全文件范围内不得再出现「已冻结 N 条显式降级说明」这类虚假承诺。
+  assert.doesNotMatch(panelSource, /已冻结 \$\{[^}]*\} 条显式降级说明/);
+});
+
+// =====================================================================
+// T18 L2 验收修复：单文件不绑全镜标签 + 纯旁白入口统一 + 行内默认音色试听
+// =====================================================================
+test('T18 buildSfxUploadTagChoices：默认只勾选未命中标签，已命中标签绝不自动绑定', async () => {
+  const { buildSfxUploadTagChoices } = await import('./storyboardWorkspace.js');
+  const items = [
+    { tag: 'rain', status: 'resolved', resolved: true, label: '命中' },
+    { tag: 'thunder', status: 'missing', resolved: false, label: '音效库缺失' },
+    { tag: 'door', status: 'file_missing', resolved: false, label: '文件丢失' },
+  ];
+  const general = buildSfxUploadTagChoices({ items, tags: ['rain', 'thunder', 'door'] });
+  assert.deepEqual(general.defaultSelected, ['thunder', 'door'], '已命中的 rain 不得被默认勾选');
+
+  const focused = buildSfxUploadTagChoices({ items, tags: ['rain', 'thunder', 'door'], focusTag: 'thunder' });
+  assert.deepEqual(focused.defaultSelected, ['thunder'], '点具体缺失标签上传时只预选该标签');
+});
+
+test('T18 validateSfxUploadTags：合法标签去重归一，非法标签给中文错误不静默丢弃', async () => {
+  const { validateSfxUploadTags, isValidSfxTag } = await import('./storyboardWorkspace.js');
+  assert.equal(isValidSfxTag('rain'), true);
+  assert.equal(isValidSfxTag('footstep_2'), true);
+  assert.equal(isValidSfxTag('雨声'), false);
+  assert.equal(isValidSfxTag('2rain'), false);
+  assert.deepEqual(validateSfxUploadTags([' Rain ', 'rain', 'door']), {
+    ok: true,
+    tags: ['rain', 'door'],
+    error: '',
+  });
+  const bad = validateSfxUploadTags(['rain', '雨声']);
+  assert.equal(bad.ok, false);
+  assert.deepEqual(bad.tags, []);
+  assert.match(bad.error, /雨声/);
+});
+
+test('T18 试听回落纯函数：行内未指定音色用 line_plan 音色，纯旁白镜头可整段试听', async () => {
+  const { resolveLinePreviewVoice, resolveShotPreviewText, canPreviewShotVoice } = await import('./storyboardWorkspace.js');
+  assert.equal(resolveLinePreviewVoice({ voice: '' }, { voice: 'zh-CN-YunxiNeural' }), 'zh-CN-YunxiNeural');
+  assert.equal(resolveLinePreviewVoice({ voice: 'zh-CN-XiaoxiaoNeural' }, { voice: 'zh-CN-YunxiNeural' }), 'zh-CN-XiaoxiaoNeural');
+  assert.equal(resolveLinePreviewVoice({ voice: '' }, null), '');
+
+  const narrationShot = {
+    dialogue: '',
+    lines: [
+      { type: 'narration', character: '', text: '夜色渐深。' },
+      { type: 'narration', character: '林清', text: '我不能再等了。' },
+    ],
+  };
+  assert.equal(resolveShotPreviewText(narrationShot, ''), '夜色渐深。；我不能再等了。');
+  assert.equal(canPreviewShotVoice(narrationShot, ''), true);
+  assert.equal(resolveShotPreviewText(narrationShot, ' 手写试听 '), '手写试听');
+  assert.equal(canPreviewShotVoice({ dialogue: '', lines: [] }, ''), false);
+});
+
+test('T18 ShotVoicePanel：选中音效文件先确认标签，只上传用户勾选的代表标签', async () => {
+  const { run } = loadShotVoicePanelHarness();
+  const workspace = await import('./storyboardWorkspace.js');
+  const uploads = [];
+  const panel = run({
+    props: {
+      shotId: 'shot_a',
+      projectId: 'proj_1',
+      shot: { id: 'shot_a', dialogue: '', lines: [], sfx_tags: ['rain', 'thunder', 'door'] },
+      dialogue: '',
+    },
+    emit: () => {},
+    workspace,
+    api: {
+      isJobActive: () => false,
+      shotVoices: async () => ({
+        shot_id: 'shot_a',
+        project_id: 'proj_1',
+        sfx_tags: ['rain', 'thunder', 'door'],
+        lines: [],
+      }),
+      getShotSfxResolution: async () => ({
+        shot_id: 'shot_a',
+        tags: ['rain', 'thunder', 'door'],
+        items: [
+          { tag: 'rain', status: 'resolved', asset_id: 'asset_rain' },
+          { tag: 'thunder', status: 'missing', message: '音效库里没有这个标签' },
+          { tag: 'door', status: 'missing', message: '音效库里没有这个标签' },
+        ],
+        resolved_count: 1,
+        missing_count: 2,
+        unresolved_count: 2,
+      }),
+      uploadSfxAsset: async (pid, file, tags) => {
+        uploads.push({ pid, name: file.name, tags: [...tags] });
+        return { filename: file.name, tags };
+      },
+      listSfxAssets: async () => [],
+      listVoices: async () => ({}),
+      getVoiceConfig: async () => ({}),
+      shotVoiceTiming: async () => ({}),
+      shotVoiceVersions: async () => [],
+      listCharacters: async () => [],
+    },
+  });
+  await panel.loadSfxResolution();
+
+  // 用户从「thunder」的「上传音效」入口选了一个文件。
+  panel.goSfxUpload('thunder');
+  panel.onSfxFileChange({ target: { files: [{ name: 'thunder.wav' }], value: 'x' } });
+  assert.equal(uploads.length, 0, '选完文件不得未经确认直接上传');
+  assert.equal(panel.sfxPendingFile.value?.name, 'thunder.wav');
+  assert.deepEqual(panel.sfxUploadChecked.value, ['thunder'], '只预选当前缺失标签，不带上已命中的 rain 或其它缺失标签');
+
+  panel.confirmSfxUpload();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.deepEqual(uploads, [{ pid: 'proj_1', name: 'thunder.wav', tags: ['thunder'] }]);
+  assert.equal(panel.sfxPendingFile.value, null, '上传完成后清空待确认草稿');
+});
+
+test('T18 ShotVoicePanel：行内试听回落到 line_plan 音色，纯旁白镜头整段试听可用', async () => {
+  const { run } = loadShotVoicePanelHarness();
+  const workspace = await import('./storyboardWorkspace.js');
+  const previews = [];
+  const originalAudio = globalThis.Audio;
+  globalThis.Audio = class {
+    constructor(url) { this.url = url; }
+    play() { return Promise.resolve(); }
+    pause() {}
+  };
+  try {
+    const panel = run({
+      props: {
+        shotId: 'shot_narr',
+        projectId: 'proj_1',
+        shot: {
+          id: 'shot_narr',
+          dialogue: '',
+          lines: [{ type: 'narration', character: '', text: '夜色渐深。' }],
+          sfx_tags: [],
+        },
+        dialogue: '',
+      },
+      emit: () => {},
+      workspace,
+      api: {
+        isJobActive: () => false,
+        shotVoices: async () => ({
+          shot_id: 'shot_narr',
+          project_id: 'proj_1',
+          dialogue: '',
+          default_text: '',
+          lines: [{ type: 'narration', character: '', text: '夜色渐深。' }],
+          sfx_tags: [],
+          line_plan: [
+            { source_index: 1, type: 'narration', character: null, text: '夜色渐深。', voice: 'zh-CN-YunxiNeural', voice_source: 'narrator' },
+          ],
+        }),
+        previewVoice: async (shotId, body) => {
+          previews.push({ shotId, ...body });
+          return { url: 'blob:mock-preview', voice: body.voice };
+        },
+        uploadSfxAsset: async () => ({ filename: 'unused.wav', tags: [] }),
+        getShotSfxResolution: async () => ({ shot_id: 'shot_narr', tags: [], items: [] }),
+        listSfxAssets: async () => [],
+        listCharacters: async () => [],
+      },
+    });
+    // 通过一次上传路径触发 loadShot(true) 拉取 line_plan（harness 中 watch/onMounted 为 no-op）。
+    await panel.uploadSfxFile({ name: 'unused.wav' }, []);
+    previews.length = 0;
+
+    assert.equal(panel.canPreviewShot.value, true, '纯旁白镜头必须可整段试听');
+    assert.equal(panel.effectiveLineVoice(panel.shotLines.value[0]), 'zh-CN-YunxiNeural');
+
+    await panel.previewLineVoice(panel.shotLines.value[0]);
+    assert.equal(previews[0]?.voice, 'zh-CN-YunxiNeural', '行内未指定音色时必须用 line_plan 的实际音色试听');
+
+    await panel.preview();
+    assert.equal(previews[1]?.text, '夜色渐深。', '纯旁白镜头整段试听必须回退传逐行拼接文本，而不是空文本');
+  } finally {
+    if (originalAudio === undefined) delete globalThis.Audio;
+    else globalThis.Audio = originalAudio;
+  }
+});
+
+test('T18 组件模板：纯旁白镜头不再误报「没有台词」，底部试听/重新生成与顶部同口径', () => {
+  const panelSource = readFileSync(fileURLToPath(new URL('../ShotVoicePanel.vue', import.meta.url)), 'utf8');
+  const template = panelSource.slice(panelSource.indexOf('<template>'), panelSource.lastIndexOf('</template>'));
+  assert.doesNotMatch(template, /v-if="!hasDialogue" class="voice-warn"/, '可合成旁白镜头不得再弹「还没有台词」警告');
+  assert.doesNotMatch(template, /:disabled="busy \|\| !hasDialogue \|\| !!activeJob \|\| !versions\.length"/, '底部重新生成不得再用 !hasDialogue 卡死纯旁白镜头');
+  assert.match(template, /:disabled="busy \|\| !canGenerateLines \|\| !!activeJob \|\| !versions\.length"/);
+  assert.match(template, /:disabled="previewing \|\| busy \|\| !canPreviewShot"/);
+  assert.match(template, /data-role="sfx-upload-confirm"/, '模板必须渲染上传前标签确认卡片');
 });
